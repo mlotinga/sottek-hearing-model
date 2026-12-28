@@ -73,8 +73,9 @@ from matplotlib import pyplot as plt
 from sottek_hearing_model.shm_subs import (shm_resample, shm_pre_proc,
                                            shm_outmid_ear_filter,
                                            shm_auditory_filtbank,
-                                           shm_signal_segment,
-                                           shm_basis_loudness,
+                                           shm_signal_blocks,
+                                           shm_block_chunks,
+                                           shm_basis_loudness_rms,
                                            shm_rms, shm_round,
                                            shm_in_check)
 from tqdm import tqdm
@@ -335,6 +336,20 @@ def shm_tonality_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
                                                  np.arange(25, 34),
                                                  np.arange(34, 62)))))
 
+    # ACF lag window Section 6.2.4 ECMA-418-2:2025
+    tauz_start = np.maximum(0.5/dfz, 2e-3)  # Equation 31 ECMA-418-2:2025 [tau_start(z)]
+    tauz_end = np.maximum(4/dfz, tauz_start + 1e-3)  # Equation 32 ECMA-418-2:2025 [tau_end(z)]
+    # Equations 33 & 34 ECMA-418-2:2025
+    mz_start = np.ceil(tauz_start*samp_rate48k).astype(int) - 1  # Starting lag window index [m_start(z)]
+    mz_end = np.floor(tauz_end*samp_rate48k).astype(int) - 1  # Ending lag window index [m_end(z)]
+
+    # Number of ACF lags needed in each (duplicated) band: up to the end of the
+    # lag window of all bands that are averaged from it
+    n_lags_dupe = np.zeros(61, dtype=int)
+    for z_band in range(n_bands):
+        i_dupe = slice(*i_num_bands_avg_dupe[:, z_band])
+        n_lags_dupe[i_dupe] = np.maximum(n_lags_dupe[i_dupe], mz_end[z_band] + 1)
+
     # Determine number of cores to use
     if parallel_cores is None:
         # number of cores to use in parallel processing
@@ -398,7 +413,7 @@ def shm_tonality_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
         # --------------------------
         # Filter equalised signal using 53 1/2Bark ERB filters according to
         # Section 5.1.4.2 ECMA-418-2:2025
-        pn_omz = shm_auditory_filtbank(pn_om[:, chan])
+        pn_omz = shm_auditory_filtbank(pn_om[:, chan], n_cores=n_cores)
 
         # Autocorrelation function analysis
         # ---------------------------------
@@ -408,8 +423,9 @@ def shm_tonality_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
         # to variables to indicate that the vectors/matrices have been modified
         # for duplicated neigbouring bands.
 
-        pn_omz_dupe = np.hstack((pn_omz[:, 0:5], pn_omz[:, 1:18],
-                                 pn_omz[:, 15:26], pn_omz[:, 25:53]))
+        # (list of views of the signals in each band, without copies)
+        pn_omz_dupe = [*pn_omz[:, 0:5].T, *pn_omz[:, 1:18].T,
+                       *pn_omz[:, 15:26].T, *pn_omz[:, 25:53].T]
 
         if wait_bar:
             band_acf_iter = tqdm(range(61), desc="Critical band autocorrelation")
@@ -426,7 +442,8 @@ def shm_tonality_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
                                        itertools.repeat(band_centre_freqs_dupe),
                                        itertools.repeat(block_size_dupe),
                                        itertools.repeat(overlap),
-                                       itertools.repeat(pn_omz_dupe))
+                                       itertools.repeat(pn_omz_dupe),
+                                       n_lags_dupe)
 
             for z_band, result in results:
                 unbiased_norm_acf_dupe[z_band] = result
@@ -438,16 +455,19 @@ def shm_tonality_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
                                                                           band_centre_freqs_dupe,
                                                                           block_size_dupe,
                                                                           overlap,
-                                                                          pn_omz_dupe)
+                                                                          pn_omz_dupe,
+                                                                          n_lags_dupe[z_band])
 
                 unbiased_norm_acf_dupe[z_band] = unbiased_norm_acf_dupe_band
 
         # Average the ACF over nB bands - Section 6.2.3 ECMA-418-2:2025
+        # (from the last band to the first: the last bands have the most time
+        # blocks, and the cores are all in use until the end if the bands that
+        # take the longest are processed first)
+        band_acf_avg_iter = range(n_bands)[::-1]
         if wait_bar:
-            band_acf_avg_iter = tqdm(range(n_bands),
+            band_acf_avg_iter = tqdm(band_acf_avg_iter,
                                      desc="Component loudness estimation")
-        else:
-            band_acf_avg_iter = range(n_bands)
 
         if n_cores > 1:
             with ThreadPoolExecutor(max_workers=n_cores) as executor:
@@ -456,7 +476,8 @@ def shm_tonality_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
                                        itertools.repeat(band_centre_freqs),
                                        itertools.repeat(block_size),
                                        itertools.repeat(end_block),
-                                       itertools.repeat(dfz),
+                                       itertools.repeat(mz_start),
+                                       itertools.repeat(mz_end),
                                        itertools.repeat(unbiased_norm_acf_dupe),
                                        itertools.repeat(i_num_bands_avg_dupe))
 
@@ -475,7 +496,8 @@ def shm_tonality_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
                  band_tonal_freqs) = shm_band_loud_components(z_band,
                                                               band_centre_freqs,
                                                               block_size,
-                                                              end_block, dfz,
+                                                              end_block,
+                                                              mz_start, mz_end,
                                                               unbiased_norm_acf_dupe,
                                                               i_num_bands_avg_dupe)
                 
@@ -747,9 +769,9 @@ def shm_tonality_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
 
 # %% shm_band_auto_correlation
 def shm_band_auto_correlation(z_band, band_centre_freqs, block_size_bands,
-                              overlap, signal_bands):
+                              overlap, signal_bands, n_lags):
     """shm_band_auto_correlation(z_band, band_centre_freqs, block_size_bands,
-                                 overlap, signal_bands)
+                                 overlap, signal_bands, n_lags)
 
     Returns the critical band autocorrelation estimate.
 
@@ -767,8 +789,12 @@ def shm_band_auto_correlation(z_band, band_centre_freqs, block_size_bands,
     overlap : float
         Proportion of overlap.
 
-    signal_bands : 2D array
+    signal_bands : list of 1D arrays
         Input critical bandpass-filtered signals.
+
+    n_lags : integer
+        Number of lags to return, starting from lag 0, at most the block size
+        (the other lags are not needed, and would take a lot of memory).
 
     Returns
     -------
@@ -777,7 +803,8 @@ def shm_band_auto_correlation(z_band, band_centre_freqs, block_size_bands,
 
     unbiased_norm_band_acf : 2D array
         Unbiased and normalised estimate of the autocorrelation
-        function in the corresponding critical band.
+        function in the corresponding critical band, arranged as
+        [lags, blocks].
 
     """
 
@@ -787,52 +814,87 @@ def shm_band_auto_correlation(z_band, band_centre_freqs, block_size_bands,
     # %% Signal processing
 
     block_size = block_size_bands[z_band]
+    i_start = block_size_bands[0] - block_size
+
+    # Half Wave Rectification
+    # -----------------------
+    # Section 5.1.6 Equation 21 ECMA-418-2:2025
+    signal_rect = np.where(signal_bands[z_band] <= 0, 0, signal_bands[z_band])
 
     # Segmentation into blocks
     # ------------------------
     # Section 5.1.5 ECMA-418-2:2025
-    i_start = block_size_bands[0] - block_size
-    signal_seg, _ = shm_signal_segment(signal_bands[:, z_band],
-                                       block_size=block_size,
-                                       overlap=overlap,
-                                       i_start=i_start)
+    signal_blocks, i_blocks = shm_signal_blocks(signal_rect,
+                                                block_size=block_size,
+                                                overlap=overlap,
+                                                i_start=i_start)
+    signal_sq_blocks, _ = shm_signal_blocks(signal_rect**2,
+                                            block_size=block_size,
+                                            overlap=overlap,
+                                            i_start=i_start)
+
+    # note that only the lags needed by the remaining code are calculated here -
+    # lags beyond 0.75*s_b are assigned zeros
+    n_lags_calc = min(n_lags, int(0.75*block_size))
+    n_blocks = i_blocks.size
+    unscaled_acf = np.empty((n_lags_calc, n_blocks), order='F')
+    # the sums in Equation 29 for lag m are over the first and the last s_b - m
+    # squared samples of the block: for the lags calculated, they are the last
+    # values of the cumulative sums, which start with the sum of the samples
+    # included for all of these lags (arranged from the last lag to the first)
+    n_samp_all = block_size - n_lags_calc + 1
+    forward_cumsum = np.empty((n_lags_calc, n_blocks), order='F')
+    reverse_cumsum = np.empty((n_lags_calc, n_blocks), order='F')
+    block_sum_sq = np.empty(n_blocks)
+
+    # (in chunks of 8 to 64 blocks)
+    for chunk in shm_block_chunks(n_blocks, chunk_size=65536//block_size):
+        # ACF implementation using DFT
+        # Section 6.2.2 Equations 27 & 28 ECMA-418-2:2025
+        # [phi_unscaled,l,z(m)]
+        fft_vals = np.fft.rfft(signal_blocks[i_blocks[chunk]],
+                               n=2*block_size, axis=1)
+        power = fft_vals*np.conj(fft_vals)
+        unscaled_acf[:, chunk] = np.fft.irfft(power, n=2*block_size,
+                                              axis=1)[:, 0:n_lags_calc].T
+
+        block_sq = signal_sq_blocks[i_blocks[chunk]]
+        block_sum_sq[chunk] = np.sum(block_sq, axis=1)
+        block_sq = block_sq.T.copy()
+        for cumsum, samp_sq in ((forward_cumsum, block_sq),
+                                (reverse_cumsum, block_sq[::-1])):
+            cumsum[0, chunk] = np.sum(samp_sq[0:n_samp_all], axis=0)
+            cumsum[1:, chunk] = samp_sq[n_samp_all:]
+    # end of for loop over chunks of blocks
+
+    # Section 6.2.2 Equation 29 ECMA-418-2:2025 [phi_l,z(m)]
+    np.cumsum(forward_cumsum, axis=0, out=forward_cumsum)
+    np.cumsum(reverse_cumsum, axis=0, out=reverse_cumsum)
+    denom = np.sqrt(reverse_cumsum*forward_cumsum)[::-1] + epsilon
+
+    unbiased_norm_acf = np.zeros((n_lags, n_blocks), order='F')
+    unbiased_norm_acf[0:n_lags_calc] = unscaled_acf/denom
 
     # Transformation into Loudness
     # ----------------------------
-    # Sections 5.1.6 to 5.1.9 ECMA-418-2:2025 [N'_basis(z)]
-    signal_rect_seg, band_basis_loudness, _ = shm_basis_loudness(signal_segmented=signal_seg,
-                                                                 band_centre_freq=band_centre_freqs[z_band])
+    # Sections 5.1.7 to 5.1.9 ECMA-418-2:2025 [N'_basis(z)]
+    block_rms = np.sqrt((2/block_size)*block_sum_sq)
+    band_basis_loudness = shm_basis_loudness_rms(block_rms,
+                                                 band_centre_freqs[z_band])
 
-    # ACF implementation using DFT
-    # Section 6.2.2 Equations 27 & 28 ECMA-418-2:2025
-    # [phi_unscaled,l,z(m)]
-    fft_vals = np.fft.rfft(signal_rect_seg, n=2*block_size, axis=0)
-    power = fft_vals*np.conj(fft_vals)
-    unscaled_acf = np.asfortranarray(np.fft.irfft(power, n=2*block_size, axis=0))
+    unbiased_norm_acf *= band_basis_loudness
 
-    # Section 6.2.2 Equation 29 ECMA-418-2:2025 [phi_l,z(m)]
-    signal_rect_seg_sq = signal_rect_seg**2
-    flip_forward_cumsum = np.cumsum(signal_rect_seg_sq, axis=0)[::-1]
-    flip_reverse_cumsum = np.cumsum(signal_rect_seg_sq[::-1], axis=0)[::-1]
-    denom = np.sqrt(flip_reverse_cumsum*flip_forward_cumsum) + epsilon
-
-    # note that the block length is used here, rather than the 2*s_b,
-    # for compatability with the remaining code - beyond 0.75*s_b is
-    # assigned (unused) zeros in the next line
-    unbiased_norm_acf = unscaled_acf[0:block_size, :]/denom
-    unbiased_norm_acf[int(0.75*block_size):block_size, :] = 0
-
-    unbiased_norm_acf_band = unbiased_norm_acf*band_basis_loudness
-
-    return z_band, unbiased_norm_acf_band
+    return z_band, unbiased_norm_acf
 # end of shm_band_auto_correlation function
 
 
 # %% shm_band_loud_components
 def shm_band_loud_components(z_band, band_centre_freqs, block_size_bands,
-                             last_block, dfz, unbiased_norm_acf, i_num_bands_avg):
+                             last_block, mz_start, mz_end, unbiased_norm_acf,
+                             i_num_bands_avg):
     """shm_band_loud_components(z_band, band_centre_freqs, block_size_bands,
-                                last_block, dfz, unbiased_norm_acf, i_num_bands_avg)
+                                last_block, mz_start, mz_end, unbiased_norm_acf,
+                                i_num_bands_avg)
 
     Returns the tonal loudness, noise loudness and tonality frequencies for the critical band.
 
@@ -850,12 +912,16 @@ def shm_band_loud_components(z_band, band_centre_freqs, block_size_bands,
     last_block : integer
         Index of the last block.
 
-    dfz : 1D array of floats
-        Bandwidths of the critical bands.
+    mz_start : 1D array of integers
+        First index of the ACF lag window for each critical band [m_start(z)].
 
-    unbiased_norm_acf : 2D array
+    mz_end : 1D array of integers
+        Last index of the ACF lag window for each critical band [m_end(z)].
+
+    unbiased_norm_acf : list of 2D arrays
         Unbiased and normalised estimate of the autocorrelation
-        function in the corresponding critical band.
+        function in each (duplicated) critical band, arranged as
+        [lags, blocks].
 
     i_num_bands_avg : 2D array of integers
         Indices for averaging adjacent critical bands.
@@ -904,9 +970,14 @@ def shm_band_loud_components(z_band, band_centre_freqs, block_size_bands,
 
 
     # %% Signal processing
-    # Averaging of frequency bands
-    mean_scaled_acf = np.mean(unbiased_norm_acf[i_num_bands_avg[0, z_band]
-                                                :i_num_bands_avg[1, z_band]],
+    # ACF lag window for the critical band
+    mz_start = mz_start[z_band]
+    mz_end = mz_end[z_band]
+
+    # Averaging of frequency bands (up to the end of the lag window)
+    mean_scaled_acf = np.mean([band_acf[0:mz_end + 1, :] for band_acf
+                               in unbiased_norm_acf[i_num_bands_avg[0, z_band]
+                                                    :i_num_bands_avg[1, z_band]]],
                               axis=0)
 
     # Average the ACF over adjacent time blocks [phibar_z'(m)]
@@ -920,48 +991,45 @@ def shm_band_loud_components(z_band, band_centre_freqs, block_size_bands,
     # end of if branch for moving mean over time blocks
 
     # Application of ACF lag window Section 6.2.4 ECMA-418-2:2025
-    tauz_start = max(0.5/dfz[z_band], 2e-3)  # Equation 31 ECMA-418-2:2025 [tau_start(z)]
-    tauz_end = max(4/dfz[z_band], tauz_start + 1e-3)  # Equation 32 ECMA-418-2:2025 [tau_end(z)]
-    # Equations 33 & 34 ECMA-418-2:2025
-    mz_start = int(np.ceil(tauz_start*samp_rate48k) - 1)  # Starting lag window index [m_start(z)]
-    mz_end = int(np.floor(tauz_end*samp_rate48k) - 1)  # Ending lag window index [m_end(z)]
     num_win_samp = mz_end - mz_start + 1  # number of samples in lag window [M]
     # Equation 35 ECMA-418-2:2025
-    # lag-windowed, detrended ACF [phi'_z,tau(m)]
-    lag_win_acf = np.zeros(mean_scaled_acf.shape, order='F')
-    lag_win_acf[mz_start
-                :mz_end + 1, :] = (mean_scaled_acf[mz_start:
-                                                   mz_end + 1, :]
-                                   - np.mean(mean_scaled_acf[mz_start:
-                                                             mz_end + 1, :],
-                                             axis=0))
+    # lag-windowed, detrended ACF [phi'_z,tau(m)] (zero outside of the window)
+    lag_win_acf = (mean_scaled_acf[mz_start:mz_end + 1, :]
+                   - np.mean(mean_scaled_acf[mz_start:mz_end + 1, :], axis=0))
 
     # Estimation of tonal loudness
     # ----------------------------
     # Section 6.2.5 Equation 36 ECMA-418-2:2025
     # ACF spectrum in the lag window [Phi'_z,tau(k)]
-    mag_fft_lag_win_acf = np.abs(np.fft.fft(lag_win_acf,
-                                            n=2*max_block_size,
-                                            axis=0))
+    # (in chunks of 16 to 31 blocks, because only the maximum of each spectrum
+    # is needed. The arrays for the ACF and the spectra are reused, and the ACF
+    # is complex, as required by the FFT)
+    n_blocks = mean_scaled_acf.shape[1]
+    max_mag = np.zeros(n_blocks)
+    kz_max = np.zeros(n_blocks, dtype=int)
+    lag_win_acf_pad = np.zeros((31, mz_end + 1), dtype=complex)
+    fft_lag_win_acf = np.empty((31, 2*max_block_size), dtype=complex)
+    for chunk in shm_block_chunks(n_blocks, chunk_size=16):
+        if not np.any(lag_win_acf[:, chunk]):
+            continue  # the spectra are zero too
 
-    mag_fft_lag_win_acf[np.isnan(mag_fft_lag_win_acf, order='F')] = 0.0
+        n_chunk = chunk.stop - chunk.start
+        lag_win_acf_pad.real[0:n_chunk, mz_start:] = lag_win_acf[:, chunk].T
+        np.fft.fft(lag_win_acf_pad[0:n_chunk], n=2*max_block_size, axis=1,
+                   out=fft_lag_win_acf[0:n_chunk])
 
-    # added to avoid spurious tiny results affecting tonal frequency
-    # identification
-    mag_fft_lag_win_acf[mag_fft_lag_win_acf <= epsilon] = 0.0
+        # Section 6.2.5 Equation 38 & 39 ECMA-418-2:2025
+        # [k_max(z)]
+        (max_mag[chunk],
+         kz_max[chunk]) = shm_spectrum_max(fft_lag_win_acf[0:n_chunk], epsilon)
+    # end of for loop over chunks of blocks
 
     # Section 6.2.5 Equation 37 ECMA-418-2:2025 [Nhat'_tonal(z)]
     # first estimation of specific loudness of tonal component in critical band
     band_tonal_loudness = mean_scaled_acf[0, :].copy()
-    mask = (2*np.max(mag_fft_lag_win_acf, axis=0)/(num_win_samp/2)
-            <= mean_scaled_acf[0, :])
-    band_tonal_loudness[mask] = 2*np.max(mag_fft_lag_win_acf[:, mask],
-                                         axis=0)/(num_win_samp/2)
+    mask = 2*max_mag/(num_win_samp/2) <= mean_scaled_acf[0, :]
+    band_tonal_loudness[mask] = 2*max_mag[mask]/(num_win_samp/2)
 
-    # Section 6.2.5 Equation 38 & 39 ECMA-418-2:2025
-    # [k_max(z)]
-    # NOTE: round is used to resolve discrepancies due to tiny floating point values at spectral line pairs
-    kz_max = np.argmax(np.round(mag_fft_lag_win_acf, 8), axis=0)
     # frequency of maximum tonal component in critical band [f_ton(z)]
     band_tonal_freqs = kz_max*(samp_rate48k/(2*max_block_size))
 
@@ -1030,6 +1098,81 @@ def shm_band_loud_components(z_band, band_centre_freqs, block_size_bands,
             band_noise_loudness,
             band_tonal_freqs)
 # end of shm_band_loud_components function
+
+
+# %% shm_spectrum_max
+def shm_spectrum_max(spectra, epsilon):
+    """shm_spectrum_max(spectra, epsilon)
+
+    Returns the maximum magnitude of the spectra of real signals, and the index
+    at which it first occurs after rounding to 8 decimal places. The results are
+    identical to those of
+
+        mag = np.abs(spectra)
+        mag[np.isnan(mag)] = 0.0
+        mag[mag <= epsilon] = 0.0
+        max_mag = np.max(mag, axis=1)
+        k_max = np.argmax(np.round(mag, 8), axis=1)
+
+    but most of the values are neither calculated twice nor rounded.
+
+    Parameters
+    ----------
+    spectra : 2D complex array
+        Spectra of real signals for all positive and negative frequencies,
+        arranged as [blocks, bins].
+
+    epsilon : float
+        Magnitudes up to this value are taken as zero, to avoid spurious tiny
+        results affecting tonal frequency identification (less than 5e-9).
+
+    Returns
+    -------
+    max_mag : 1D array
+        Maximum magnitude of each spectrum.
+
+    k_max : 1D array of integers
+        Index of the first maximum of each rounded magnitude spectrum.
+
+    """
+
+    # %% Signal processing
+
+    n_blocks, n_bins = spectra.shape
+    n_half = n_bins//2 + 1  # number of bins without the negative frequencies
+
+    mag = np.abs(spectra[:, 0:n_half])
+    max_mag = np.max(mag, axis=1)
+
+    if not np.all(np.isfinite(max_mag*1e8)):
+        # special values: all steps for all bins
+        mag = np.abs(spectra)
+        mag[np.isnan(mag)] = 0.0
+        mag[mag <= epsilon] = 0.0
+
+        return np.max(mag, axis=1), np.argmax(np.round(mag, 8), axis=1)
+
+    # bins at which the magnitude can be the maximum, or can be rounded to the
+    # same value, for positive frequencies...
+    limit = max_mag*(1 - 1e-9) - 4e-8
+    i_near = np.flatnonzero(mag >= limit[:, np.newaxis])
+    l_near, k_near = np.divmod(i_near, n_half)
+    # ... and the corresponding negative frequencies (the spectrum of a real
+    # signal is symmetric, except for the last digits)
+    l_near = np.tile(l_near, 2)
+    k_near = np.concatenate((k_near, -k_near % n_bins))
+    mag_near = np.abs(spectra[l_near, k_near])
+
+    np.maximum.at(max_mag, l_near, mag_near)
+    max_mag[max_mag <= epsilon] = 0.0
+
+    # NOTE: round is used to resolve discrepancies due to tiny floating point values at spectral line pairs
+    is_max = np.round(mag_near, 8) == np.round(max_mag, 8)[l_near]
+    k_max = np.full(n_blocks, n_bins)
+    np.minimum.at(k_max, l_near[is_max], k_near[is_max])
+
+    return max_mag, k_max
+# end of shm_spectrum_max function
 
 
 # %% shm_noise_red_lowpass

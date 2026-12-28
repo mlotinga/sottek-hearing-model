@@ -28,8 +28,14 @@ shm_envelopes : Segments the signal into time blocks and computes the signal env
 shm_spectral_weight : Identifies modulation spectral peaks and applies weighting
                       to modulation spectra in each time block and critical band.
 
+shm_spectral_weight_band : As shm_spectral_weight, for all time blocks of a critical
+                           band.
+
 shm_fundamental_mod_rate : Calculates the fundamental modulation rate in each time
                            block and critical band.
+
+shm_fundamental_mod_rate_band : As shm_fundamental_mod_rate, for all time blocks of a
+                                critical band.
 
 Ownership and Quality Assurance
 -------------------------------
@@ -63,7 +69,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 import matplotlib as mpl
 from matplotlib import pyplot as plt
 from scipy.fft import (fft)
-from scipy.signal import (hilbert, windows, find_peaks)
+from scipy.signal import (windows, find_peaks, peak_prominences)
 from scipy.interpolate import PchipInterpolator
 from sottek_hearing_model.shm_subs import (shm_dimensional,
                                            shm_resample,
@@ -71,13 +77,12 @@ from sottek_hearing_model.shm_subs import (shm_dimensional,
                                            shm_outmid_ear_filter,
                                            shm_auditory_filtbank,
                                            shm_signal_segment_blocks,
-                                           shm_signal_segment,
-                                           shm_basis_loudness,
-                                           shm_downsample,
+                                           shm_block_envelopes,
+                                           shm_basis_loudness_rms,
                                            shm_mod_weight,
                                            shm_mod_lowpass,
                                            shm_round, shm_rms,
-                                           shm_in_check, shm_signal_segment)
+                                           shm_in_check)
 from tqdm import tqdm
 from sottek_hearing_model.filters import weight_A_t
 from sottek_hearing_model.plotting_tools import create_figure, show_plot
@@ -356,7 +361,7 @@ def shm_roughness_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
         # --------------------------
         # Filter equalised signal using 53 1/2Bark ERB filters according to
         # Section 5.1.4.2 ECMA-418-2:2025
-        pn_omz = shm_auditory_filtbank(pn_om[:, chan])
+        pn_omz = shm_auditory_filtbank(pn_om[:, chan], n_cores=n_cores)
 
         # Note: At this stage, typical computer RAM limits impose a need to
         # loop through the critical bands rather than continue with a
@@ -415,29 +420,21 @@ def shm_roughness_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
 
         # Section 7.1.3 equation 66 ECMA-418-2:2025 [Phi(k)_E,l,z]
         mod_spectra = np.zeros(envelopes.shape, order='F')
-        envelope_win = envelopes*np.tile(shm_dimensional(windows.hann(block_size1500,
-                                                                      sym=False),
-                                                         target_dim=3),
-                                         reps=[1, envelopes.shape[1],
-                                               n_bands])/np.sqrt(0.375)
+        envelope_win = envelopes*shm_dimensional(windows.hann(block_size1500,
+                                                              sym=False),
+                                                 target_dim=3)/np.sqrt(0.375)
         envelope_win = np.asfortranarray(envelope_win)
 
         # Equation 66 & 67
         denom = shm_dimensional(np.max(basis_loudness, 1))*np.sum(envelope_win**2,
                                                                   0)
         mask = denom != 0  # Equation 66 criteria for masking
-        # broadcast mask
-        mask_rep = np.asfortranarray(np.broadcast_to(mask, mod_spectra.shape))
         scaling = np.divide(basis_loudness**2, denom, out=np.zeros_like(denom),
                             where=mask)  # Equation 66 factor
-        # broadcast scaling
-        scaling_rep = np.broadcast_to(scaling, mask_rep.shape)
-        mod_spectra[mask_rep] = np.ravel((np.reshape(scaling_rep[mask_rep],
-                                                     (block_size1500, -1, n_bands))
-                                          * np.abs(fft(np.reshape(envelope_win[mask_rep],
-                                                                  (block_size1500,
-                                                                   -1, n_bands)),
-                                                       axis=0))**2))
+        envelope_dft = fft(np.reshape(envelope_win[:, mask],
+                                      (block_size1500, -1, n_bands)), axis=0)
+        mod_spectra[:, mask] = scaling[mask]*np.reshape(np.abs(envelope_dft)**2,
+                                                        (block_size1500, -1))
 
         # Envelope noise reduction
         # ------------------------
@@ -492,46 +489,21 @@ def shm_roughness_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
 
         # Modulation peak picking and weighting
         # Section 7.1.5.1 ECMA-418-2:2025
-        # parallel processing loop over critical bands and blocks
-        
+        # loop over critical bands
+
         if wait_bar:
             band_iter = tqdm(range(n_bands),
                              desc="Modulation rates")
         else:
             band_iter = range(n_bands)
 
-        block_iter = range(n_blocks)
-
-        if n_cores > 1:
-            par_tasks = list(itertools.product(band_iter, block_iter))
-            with ThreadPoolExecutor(max_workers=n_cores) as executor:
-                results = executor.map(lambda p:
-                                       shm_spectral_weight(p[0], p[1],
-                                                           error_correction,
-                                                           res_dft1500,
-                                                           theta,
-                                                           mod_weight_spectra_avg[:, p[1], p[0]]),
-                                       par_tasks)
-
-            for (z_band, l_block,
-                 mod_amp_band_block,
-                 mod_rate_band_block) in results:
-
-                mod_amp[:, l_block, z_band] = mod_amp_band_block
-                mod_rate[:, l_block, z_band] = mod_rate_band_block
-        
-        else:  # no parallel processing: run in loop to save memory
-            for z_band in band_iter:
-                for l_block in block_iter:
-                    (z_band, l_block,
-                     mod_amp_band_block,
-                     mod_rate_band_block) = shm_spectral_weight(z_band, l_block,
+        for z_band in band_iter:
+            (mod_amp[:, :, z_band],
+             mod_rate[:, :, z_band]) = shm_spectral_weight_band(z_band,
                                                                 error_correction,
-                                                                res_dft1500, theta,
-                                                                mod_weight_spectra_avg[:, l_block, z_band])
-
-                    mod_amp[:, l_block, z_band] = mod_amp_band_block
-                    mod_rate[:, l_block, z_band] = mod_rate_band_block
+                                                                res_dft1500,
+                                                                theta,
+                                                                mod_weight_spectra_avg[:, :, z_band])
 
         # Section 7.1.5.2 ECMA-418-2:2025 - Weighting for high modulation rates
         # Equation 85 [G_l,z,i(f_p,i(l,z))]
@@ -553,7 +525,7 @@ def shm_roughness_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
         mod_fund_rate = np.zeros([n_blocks, n_bands], order='F')
         mod_max_weight = np.zeros([10, n_blocks, n_bands], order='F')
 
-        # parallel processing loop over critical bands and blocks
+        # loop over critical bands
 
         if wait_bar:
             band_iter = tqdm(range(n_bands),
@@ -561,35 +533,11 @@ def shm_roughness_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
         else:
             band_iter = range(n_bands)
 
-        block_iter = range(n_blocks)
-
-        if n_cores > 1:
-            par_tasks = list(itertools.product(band_iter, block_iter))
-            with ThreadPoolExecutor(max_workers=n_cores) as executor:
-                results = executor.map(lambda p:
-                                       shm_fundamental_mod_rate(p[0], p[1],
-                                                                mod_rate[:, p[1], p[0]],
-                                                                mod_amp_hi_weight[:, p[1], p[0]]),
-                                       par_tasks)
-
-            for (z_band, l_block,
-                 mod_fund_rate_band_block,
-                 mod_max_weight_band_block) in results:
-
-                mod_fund_rate[l_block, z_band] = mod_fund_rate_band_block
-                mod_max_weight[:, l_block, z_band] = mod_max_weight_band_block
-            
-        else:  # no parallel processing: run in nested loop to save memory
-            for z_band in band_iter:
-                for l_block in block_iter:
-                    (z_band, l_block,
-                     mod_fund_rate_band_block,
-                     mod_max_weight_band_block) = shm_fundamental_mod_rate(z_band, l_block,
-                                                                           mod_rate[:, l_block, z_band],
-                                                                           mod_amp_hi_weight[:, l_block, z_band])
-
-                    mod_fund_rate[l_block, z_band] = mod_fund_rate_band_block
-                    mod_max_weight[:, l_block, z_band] = mod_max_weight_band_block
+        for z_band in band_iter:
+            (mod_fund_rate[:, z_band],
+             mod_max_weight[:, :, z_band]) = shm_fundamental_mod_rate_band(z_band,
+                                                                           mod_rate[:, :, z_band],
+                                                                           mod_amp_hi_weight[:, :, z_band])
 
         # Equation 95 [A(l,z)]
         rough_lo_weight = shm_mod_weight(mod_fund_rate, mod_freq_max_weight,
@@ -832,30 +780,33 @@ def shm_envelopes(z_band, block_size, overlap,
     """
 
     # %% Signal processing
-    # Segmentation into blocks
-    # ------------------------
-
+    # Segmentation into blocks and envelope power spectral analysis
+    # -------------------------------------------------------------
     # Section 5.1.5 ECMA-418-2:2025
-    pn_lz, l_blocks_out = shm_signal_segment(pn_omz_band,
-                                             block_size=block_size,
-                                             overlap=overlap,
-                                             i_start=i_start,
-                                             end_shrink=True)
-
-    # Transformation into Loudness
-    # ----------------------------
-    # Sections 5.1.6 to 5.1.9 ECMA-418-2:2025
-    _, band_basis_loudness, _ = shm_basis_loudness(signal_segmented=pn_lz.copy(),
-                                                   band_centre_freq=band_centre_freq)
-
-    # Envelope power spectral analysis
-    # --------------------------------
     # Sections 7.1.2 ECMA-418-2:2025
     # magnitude of Hilbert transform with downsample - Equation 65
     # [p(ntilde)_E,l,z]
-    band_envelopes = shm_downsample(np.abs(hilbert(pn_lz,
-                                                  axis=0)),
-                                   downsample=32)
+    band_envelopes, l_blocks_out = shm_block_envelopes(pn_omz_band,
+                                                       block_size=block_size,
+                                                       overlap=overlap,
+                                                       i_start=i_start,
+                                                       downsample=32)
+
+    # Transformation into Loudness
+    # ----------------------------
+    # Sections 5.1.6 and 5.1.7 ECMA-418-2:2025 - half-wave rectification and
+    # RMS of each block
+    # (np.cumsum adds the samples one after the other, as np.sum does for the
+    # segmented signal in shm_basis_loudness: the last digits depend on it)
+    signal_rect_sq = np.where(pn_omz_band <= 0, 0, pn_omz_band)[i_start:]**2
+    block_sum_sq = np.array([np.cumsum(signal_rect_sq[l_start:l_start
+                                                      + block_size])[-1]
+                             for l_start in l_blocks_out])
+    block_rms = np.sqrt((2/block_size)*block_sum_sq)
+
+    # Sections 5.1.8 and 5.1.9 ECMA-418-2:2025
+    band_basis_loudness = shm_basis_loudness_rms(block_rms=block_rms,
+                                                 band_centre_freq=band_centre_freq)
 
     return (z_band, l_blocks_out, band_basis_loudness, band_envelopes)
 
@@ -1016,6 +967,160 @@ def shm_spectral_weight(z_band, l_block, error_correction, res_dft1500, theta, m
 # end of shm_spectral_weight function
 
 
+# %% shm_spectral_weight_band
+def shm_spectral_weight_band(z_band, error_correction, res_dft1500, theta,
+                             mod_weight_spectra_avg_band):
+    """shm_spectral_weight_band(z_band, error_correction, res_dft1500, theta,
+                                mod_weight_spectra_avg_band)
+
+    Modulation spectral weighting and peak picking as defined in section 7.1.5
+    of ECMA-418-2:2025, for all time blocks of a critical band at once. The
+    results are identical to those of shm_spectral_weight for each block, which
+    is still used for blocks that need special treatment (duplicated peak
+    prominences or values that are not finite).
+
+    Parameters
+    ----------
+    z_band : int
+        Critical band index.
+
+    error_correction : 1D array
+        Error correction factors from table 10 of ECMA-418-2:2025.
+
+    res_dft1500 : float
+        Resolution of the DFT at 1500 Hz sampling rate.
+
+    theta : 1D array
+        Indices for error correction factors from table 10 of ECMA-418-2:2025.
+
+    mod_weight_spectra_avg_band : 2D array
+        Averaged weighted modulation amplitude spectra for the current band,
+        arranged as [bins, blocks].
+
+    Returns
+    -------
+    mod_amp_band : 2D array
+        Modulation amplitudes for the current band, arranged as
+        [peaks, blocks].
+
+    mod_rate_band : 2D array
+        Modulation rates for the current band, arranged as [peaks, blocks].
+
+    """
+
+    # %% Define constants
+
+    # Start and end indices for modulation spectrum analysis
+    start_idx = 2
+    end_idx = 255
+
+    n_blocks = mod_weight_spectra_avg_band.shape[1]
+
+    # %% Signal processing
+
+    mod_amp_band = np.zeros((10, n_blocks))
+    mod_rate_band = np.zeros((10, n_blocks))
+
+    # blocks that can be processed together
+    regular = np.all(np.isfinite(mod_weight_spectra_avg_band), axis=0)
+
+    # identify peaks in each block: the spectra of all blocks are arranged in
+    # sequence, separated by infinite values (which have the same effect as the
+    # start and end of the individual spectra on the prominences)
+    n_bins = end_idx - start_idx + 1  # including the separator
+    spectra = np.full((n_blocks, n_bins), np.inf)
+    spectra[:, :-1] = mod_weight_spectra_avg_band[start_idx:end_idx, :].T
+    spectra[~regular, :-1] = 0
+    spectra = np.ravel(spectra)
+    i_pks, _ = find_peaks(spectra)
+    i_pks = i_pks[np.isfinite(spectra[i_pks])]  # discard the separators
+    proms, _, _ = peak_prominences(spectra, i_pks)
+    l_blocks = i_pks//n_bins  # time block index of each peak
+
+    # consider 10 highest prominence peaks only
+    n_pks = np.bincount(l_blocks, minlength=n_blocks)
+    mask = n_pks > 10
+    proms_sorted = proms[np.lexsort((-proms, l_blocks))]
+    proms_limit = np.zeros(n_blocks)
+    proms_limit[mask] = proms_sorted[(np.cumsum(n_pks) - n_pks + 9)[mask]]
+    mask = proms >= proms_limit[l_blocks]
+    i_pks = i_pks[mask]
+    l_blocks = l_blocks[mask]
+    # (duplicated peak prominences: see shm_spectral_weight)
+    regular[np.bincount(l_blocks, minlength=n_blocks) > 10] = False
+
+    # consider peaks meeting criterion
+    phi_pks = spectra[i_pks]
+    phi_max = np.full(n_blocks, -np.inf)
+    np.maximum.at(phi_max, l_blocks, phi_pks)
+    mask = ((phi_pks > 0.05*phi_max[l_blocks])  # Equation 72 criterion
+            & regular[l_blocks])
+    i_pks = i_pks[mask]
+    l_blocks = l_blocks[mask]
+    k_locs = i_pks % n_bins + start_idx  # [k_p,i(l,z)]
+    i_peaks = np.arange(i_pks.size) - np.searchsorted(l_blocks, l_blocks)
+
+    # Equation 74 ECMA-418-2:2025
+    # [Phihat_E,l,z]
+    mod_amp_mat = spectra[i_pks[:, np.newaxis] + np.arange(-1, 2)]
+
+    # Equation 82 [A_i(l,z)]
+    mod_amp_band[i_peaks, l_blocks] = np.sum(mod_amp_mat, axis=1)
+
+    # Equation 75 ECMA-418-2:2025
+    # [K]
+    k_mat = k_locs[:, np.newaxis] + np.arange(-1, 2)
+    mod_index_mat = np.stack((k_mat**2, k_mat, np.ones_like(k_mat)), axis=2)
+
+    # Equation 73 solution [C]
+    coeff_vec = np.linalg.solve(mod_index_mat, mod_amp_mat[:, :, np.newaxis])
+
+    # Equation 76 ECMA-418-2:2025 [ftilde_p,i(l,z)]
+    mod_rate_est = -(coeff_vec[:, 1]/(2*coeff_vec[:, 0]))*res_dft1500
+
+    # Equation 79 ECMA-418-2:2025 [beta(theta)], arranged as [peaks, theta]
+    error_beta = ((np.floor(mod_rate_est/res_dft1500)
+                   + theta[:33]/32)*res_dft1500
+                  - (mod_rate_est + error_correction[theta[:33]]))
+
+    # Equation 80 ECMA-418-2:2025 [theta_min]
+    theta_min_error = np.argmin(np.abs(error_beta), axis=1)
+
+    # Equation 81 ECMA-418-2:2025 [theta_corr]
+    i_all = np.arange(i_pks.size)
+    theta_corr = np.where((theta_min_error > 0)
+                          & (error_beta[i_all, theta_min_error]
+                             * error_beta[i_all, theta_min_error - 1]
+                             < 0),
+                          theta_min_error, theta_min_error + 1)
+    # (outside of the range of theta: see shm_spectral_weight)
+    regular[l_blocks[theta_corr > 32]] = False
+    theta_corr = np.minimum(theta_corr, 32)
+
+    # Equation 78 ECMA-418-2:2025
+    # [rho(ftilde_p,i(l,z))]
+    bias_adjust = (error_correction[theta_corr - 1]
+                   - (error_correction[theta_corr]
+                      - error_correction[theta_corr - 1])
+                   * error_beta[i_all, theta_corr - 1]
+                   / (error_beta[i_all, theta_corr]
+                      - error_beta[i_all, theta_corr - 1]))
+
+    # Equation 77 ECMA-418-2:2025 [f_p,i(l,z)]
+    mod_rate_band[i_peaks, l_blocks] = mod_rate_est[:, 0] + bias_adjust
+
+    # blocks that need special treatment
+    for l_block in np.flatnonzero(~regular):
+        (_, _, mod_amp_band[:, l_block],
+         mod_rate_band[:, l_block]) = shm_spectral_weight(z_band, l_block,
+                                                          error_correction,
+                                                          res_dft1500, theta,
+                                                          mod_weight_spectra_avg_band[:, l_block])
+
+    return mod_amp_band, mod_rate_band
+# end of shm_spectral_weight_band function
+
+
 # %% multiprocessing helper function for fundamental modulation rate estimation
 def shm_fundamental_mod_rate(z_band, l_block, mod_rate_band_block, mod_amp_hi_weight_band_block):
     """shm_fundamental_mod_rate(z_band, l_block, mod_rate_band_block, mod_amp_hi_weight_band_block)
@@ -1146,3 +1251,158 @@ def shm_fundamental_mod_rate(z_band, l_block, mod_rate_band_block, mod_amp_hi_we
         # end of if branch for non-zero modulation rates
     return (z_band, l_block, mod_fund_rate_band_block, mod_max_weight_band_block)
 # end of shm_fundamental_mod_rate function
+
+
+# %% shm_fundamental_mod_rate_band
+def shm_fundamental_mod_rate_band(z_band, mod_rate_band,
+                                  mod_amp_hi_weight_band):
+    """shm_fundamental_mod_rate_band(z_band, mod_rate_band,
+                                     mod_amp_hi_weight_band)
+
+    Estimate the fundamental modulation rates and associated modulation
+    amplitudes for all time blocks of a critical band at once, weighted for
+    distance between the peak centre of gravity and the maximum peak, according
+    to section 7.1.5.3 of ECMA-418-2:2025. The results are identical to those
+    of shm_fundamental_mod_rate for each block, which is still used for blocks
+    that need special treatment (values that are not finite, or modulation rates of
+    zero that are not the last ones).
+
+    Parameters
+    ----------
+    z_band : int
+        Critical band index.
+
+    mod_rate_band : 2D array
+        Modulation rates for the critical band, arranged as [peaks, blocks].
+
+    mod_amp_hi_weight_band : 2D array
+        Weighted modulation amplitudes for the critical band, arranged as
+        [peaks, blocks].
+
+    Returns
+    -------
+    mod_fund_rate_band : 1D array
+        Fundamental modulation rate for each time block.
+
+    mod_max_weight_band : 2D array
+        Modulation amplitudes for each time block, arranged as
+        [peaks, blocks].
+
+    """
+
+    # %% Define constants
+
+    epsilon = 1e-12  # small value to avoid divide by zero
+
+    n_max, n_blocks = mod_rate_band.shape
+
+    # %% Signal processing
+    # Section 7.1.5.3 ECMA-418-2:2025 - Estimation of fundamental modulation rate
+
+    def sum_sets(vals, n_vals):
+        """np.sum of the first n_vals values along the last axis"""
+        sums = np.zeros(n_vals.shape)
+        for n_val in np.unique(n_vals):
+            mask = n_vals == n_val
+            sums[mask] = np.sum(vals[mask][:, :n_val], axis=1)
+        return sums
+
+    # output array initialisation
+    mod_fund_rate_band = np.zeros(n_blocks)
+    mod_max_weight_band = np.zeros((n_max, n_blocks))
+
+    # blocks that can be processed together: finite values, and all non-zero
+    # modulation rates first
+    is_peak = mod_rate_band > 0
+    n_peaks = np.sum(is_peak, axis=0)
+    regular = np.all(np.isfinite(mod_rate_band)
+                     & np.isfinite(mod_amp_hi_weight_band)
+                     & (is_peak == (np.arange(n_max)[:, np.newaxis] < n_peaks)),
+                     axis=0)
+
+    # Proceed with rate detection if non-zero modulation rates
+    l_blocks = np.flatnonzero(regular & (n_peaks > 0))
+    i_all = np.arange(l_blocks.size)
+    n_peaks = n_peaks[l_blocks]
+    # arranged as [blocks, peaks]
+    is_peak = is_peak[:, l_blocks].T
+    mod_rate = mod_rate_band[:, l_blocks].T
+    mod_amp = mod_amp_hi_weight_band[:, l_blocks].T
+
+    # In the following, the arrays are arranged as [blocks, i_0, i], for all
+    # combinations of peaks i_0 and i
+    mod_rate_i = mod_rate[:, np.newaxis, :]
+    mod_rate_i0 = np.where(is_peak, mod_rate, 1.0)[:, :, np.newaxis]
+
+    # Equation 88 [R_i_0(i)] (rounded as in shm_round, for which the result
+    # depends on the number of values)
+    round_shift = np.array([10**(-n - 1) for n in range(n_max + 1)])[n_peaks]
+    mod_rate_ratio = np.round(mod_rate_i/mod_rate_i0
+                              + round_shift[:, np.newaxis, np.newaxis])
+
+    # term of Equations 89 and 90
+    denom = mod_rate_ratio*mod_rate_i0
+    ratio_error = np.abs(np.divide(mod_rate_i, denom,
+                                   out=np.zeros_like(denom),
+                                   where=denom != 0) - 1)
+
+    # sort by ratio, and by error for duplicated ratios (peaks that do not
+    # exist are placed last), so that the first index of each ratio is the
+    # single index to be selected from duplicated values (Equation 89 [i])
+    ratio_sort = np.where(is_peak[:, np.newaxis, :], mod_rate_ratio, np.inf)
+    i_sort = np.lexsort((ratio_error, ratio_sort), axis=-1)
+    ratio_sort = np.take_along_axis(ratio_sort, i_sort, axis=-1)
+    is_repeat = ratio_sort[:, :, 1:] == ratio_sort[:, :, :-1]
+    is_first = np.insert(~is_repeat, 0, True, axis=-1)
+    is_dupe = np.insert(is_repeat, n_max - 1, False, axis=-1)
+
+    # Equation 90 [I_i_0]
+    in_set = (is_first & np.isfinite(ratio_sort)
+              & (np.take_along_axis(ratio_error, i_sort, axis=-1) < 0.04))
+    n_set = np.sum(in_set, axis=-1)
+    # indices in the set, non-duplicated ratios first
+    i_order = np.argsort(np.where(in_set, is_dupe*n_max + np.arange(n_max),
+                                  np.inf), axis=-1)
+    ind_set = np.take_along_axis(i_sort, i_order, axis=-1)
+
+    # Equation 91 [E_i_0]
+    amp_set = np.take_along_axis(np.broadcast_to(mod_amp[:, np.newaxis, :],
+                                                 ind_set.shape),
+                                 ind_set, axis=-1)
+    harm_comp_energy = np.where(is_peak, sum_sets(amp_set, n_set), -np.inf)
+
+    # set with maximum energy: arrays arranged as [blocks, i]
+    i_max_energy = np.argmax(harm_comp_energy, axis=1)
+    mod_fund_rate_band[l_blocks] = mod_rate[i_all, i_max_energy]
+    ind_set_max = ind_set[i_all, i_max_energy]
+    n_set_max = n_set[i_all, i_max_energy]
+    in_set_max = np.arange(n_max) < n_set_max[:, np.newaxis]
+    amp_set_max = amp_set[i_all, i_max_energy]
+    rate_set_max = np.take_along_axis(mod_rate, ind_set_max, axis=-1)
+
+    # Equation 94 [i_peak]
+    i_peak_amp = np.argmax(np.where(in_set_max, amp_set_max, -np.inf), axis=1)
+
+    # Equation 93 [w_peak]
+    # (the power is evaluated for scalars, as in shm_fundamental_mod_rate: for
+    # arrays, NumPy may use a different function, with different rounding)
+    gravity_dist = np.abs(sum_sets(rate_set_max*amp_set_max, n_set_max)
+                          / sum_sets(amp_set_max + epsilon, n_set_max)
+                          - rate_set_max[i_all, i_peak_amp])
+    gravity_weight = 1 + 0.1*np.array([dist**0.749 for dist in gravity_dist])
+
+    # Equation 92 [Ahat(i)]
+    i_blocks, i_set = np.nonzero(in_set_max)
+    mod_max_weight_band[ind_set_max[i_blocks, i_set],
+                        l_blocks[i_blocks]] = (gravity_weight[i_blocks]
+                                               * amp_set_max[i_blocks, i_set])
+
+    # blocks that need special treatment
+    for l_block in np.flatnonzero(~regular):
+        (_, _, mod_fund_rate_band[l_block],
+         mod_max_weight_band[:, l_block]) = shm_fundamental_mod_rate(z_band, l_block,
+                                                                     mod_rate_band[:, l_block],
+                                                                     mod_amp_hi_weight_band[:, l_block])
+
+    return mod_fund_rate_band, mod_max_weight_band
+# end of shm_fundamental_mod_rate_band function

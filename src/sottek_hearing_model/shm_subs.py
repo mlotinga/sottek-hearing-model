@@ -20,6 +20,8 @@ Functions
 shm_auditory_filtbank : Implements the auditory filter bank based on half-overlapping
                         critical bands.
 shm_basis_loudness : Computes the basis loudness.
+shm_basis_loudness_rms : Computes the basis loudness from the root mean square values
+                         of the blocks.
 shm_outmid_ear_filter : Applies the outer-middle ear filter according to the selected
                         sound field.
 shm_pre_proc : Prepares the input signal with truncation and zero-padding
@@ -28,6 +30,11 @@ shm_signal_segment_blocks : Segments the input signal into blocks.
 shm_signal_segment : Segments the input signal into non-overlapping frames.
 shm_downsample : Downsamples the input signal using a simple throw-away
                  decimation method.
+shm_block_chunks : Divides the time blocks into chunks, for calculations with a small
+                   number of blocks at a time.
+shm_signal_blocks : Gives access to the overlapped blocks of a signal without copying
+                    the signal.
+shm_block_envelopes : Computes the downsampled envelopes of the blocks of a signal.
 shm_dimensional : Adds or removes array dimensions.
 shm_mod_weight : Computes modulation weighting for the input signal.
 shm_mod_lowpass : Applies a low-pass smoothing filter to the specific modulation.
@@ -45,6 +52,7 @@ shm_hsa_window_response : Computes the analysis-window frequency response used
                           by the High-resolution Spectral Analysis (HSA).
 shm_hsa : Solves the High-resolution Spectral Analysis (HSA) linear system for
           a set of candidate modulation rates.
+shm_hsa_batch : Solves many independent HSA linear systems at once.
 
 Ownership and Quality Assurance
 -------------------------------
@@ -74,12 +82,16 @@ here with permission.
 
 # %% Imports and parameter setup
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 import matplotlib as mpl
 from matplotlib import pyplot as plt
 import matplotlib.ticker as ticker
-from scipy.signal import (freqz, lfilter, resample_poly, sosfilt, sosfreqz)
+from scipy.signal import (freqz, hilbert, lfilter, resample_poly, sosfilt,
+                          sosfreqz)
 from scipy.special import comb
 from math import gcd
+from concurrent.futures import ThreadPoolExecutor
+import itertools
 import bottleneck as bn
 from sottek_hearing_model.plotting_tools import create_figure, show_plot
 
@@ -92,8 +104,8 @@ mpl.rcParams['figure.autolayout'] = True
 
 
 # %% shm_auditory_filtbank
-def shm_auditory_filtbank(signal, out_plot=False):
-    """shm_auditory_filtbank(signal, out_plot=False)
+def shm_auditory_filtbank(signal, out_plot=False, n_cores=1):
+    """shm_auditory_filtbank(signal, out_plot=False, n_cores=1)
 
     Returns a set of signals, bandpass filtered for the inner ear response
     in each half-Bark critical band rate scale width, according to
@@ -109,6 +121,9 @@ def shm_auditory_filtbank(signal, out_plot=False):
     out_plot : Boolean true/false (default: false)
         Flag indicating whether to generate a figure a frequency and
         phase response figure for the filter bank.
+
+    n_cores : integer (default: 1)
+        Number of critical bands to filter in parallel (using threads).
 
     Returns
     -------
@@ -155,7 +170,8 @@ def shm_auditory_filtbank(signal, out_plot=False):
     else:
         raise ValueError("Input signal must have no more than two dimensions.")
 
-    for z_band in range(53):
+    def filter_band(z_band):
+        """Filters the signal for one critical band, and returns the filter"""
         # Section 5.1.4.1 Equation 8 ECMA-418-2:2025
         tau = (1/(2**(2*k - 1)))*comb(2*k - 2, k - 1)*(1/dfz[z_band])
 
@@ -184,9 +200,17 @@ def shm_auditory_filtbank(signal, out_plot=False):
             signal_filtered[:, z_band] = 2*np.real(lfilter(b_m, a_m, signal,
                                                            axis=0))
 
-        # Plot figures
+        return b_m, a_m
 
-        if out_plot:
+    if n_cores > 1:
+        with ThreadPoolExecutor(max_workers=n_cores) as executor:
+            band_filters = list(executor.map(filter_band, range(53)))
+    else:  # no parallel processing
+        band_filters = [filter_band(z_band) for z_band in range(53)]
+
+    # Plot figures
+    if out_plot:
+        for z_band, (b_m, a_m) in enumerate(band_filters):
             f, H = freqz(b_m, a=a_m, worN=int(10e3), whole=True,
                          fs=samp_rate48k)
             phir = np.angle(H)
@@ -223,8 +247,8 @@ def shm_auditory_filtbank(signal, out_plot=False):
             
             show_plot(fig)
 
-        # end of if branch for outPlot
-    # end of for loop over bands
+        # end of for loop over bands
+    # end of if branch for outPlot
 
     return signal_filtered
 # end of shm_auditory_filtbank function
@@ -263,6 +287,53 @@ def shm_basis_loudness(signal_segmented, band_centre_freq=None):
     -----------
     The input signal is a band-limited segmented signal obtained using
     shm_auditory_filtbank.m and shm_signal_segment.m
+
+    """
+
+    # %% Signal processing
+
+    # Half Wave Rectification
+    # -----------------------
+    # Section 5.1.6 Equation 21 ECMA-418-2:2020
+    signal_rect_seg = signal_segmented
+    signal_rect_seg[signal_segmented <= 0] = 0
+
+    # Calculation of RMS
+    # ------------------
+    # Section 5.1.7 Equation 22 ECMA-418-2:2025
+    block_rms = np.sqrt((2/signal_rect_seg.shape[0])*np.sum(signal_rect_seg**2,
+                                                            axis=0))
+
+    # Transformation into Loudness
+    # ----------------------------
+    # Sections 5.1.8 and 5.1.9 ECMA-418-2:2025
+    basis_loudness = shm_basis_loudness_rms(block_rms, band_centre_freq)
+
+    return (signal_rect_seg, basis_loudness, block_rms)
+# end of shm_basis_loudness function
+
+
+# %% shm_basis_loudness_rms
+def shm_basis_loudness_rms(block_rms, band_centre_freq=None):
+    """shm_basis_loudness_rms(block_rms, band_centre_freq=None)
+
+    Returns the basis loudness according to ECMA-418-2:2025 (the Sottek Hearing
+    Model) for the RMS values of the rectified, segmented band-limited signal
+    (the last step of shm_basis_loudness).
+
+    Parameters
+    ----------
+    block_rms : 1D or 2D array
+        RMS for each time block (Section 5.1.7 Equation 22 ECMA-418-2:2025).
+
+    band_centre_freq : double (optional, default: None)
+        Critical band centre frequency - if None, all bands are assumed to be
+        present in block_rms.
+
+    Returns
+    -------
+    basis_loudness : 1D, 2D or 3D array
+        Basis loudness in each block.
 
     """
 
@@ -307,18 +378,6 @@ def shm_basis_loudness(signal_segmented, band_centre_freq=None):
 
     # %% Signal processing
 
-    # Half Wave Rectification
-    # -----------------------
-    # Section 5.1.6 Equation 21 ECMA-418-2:2020
-    signal_rect_seg = signal_segmented
-    signal_rect_seg[signal_segmented <= 0] = 0
-
-    # Calculation of RMS
-    # ------------------
-    # Section 5.1.7 Equation 22 ECMA-418-2:2025
-    block_rms = np.sqrt((2/signal_rect_seg.shape[0])*np.sum(signal_rect_seg**2,
-                                                            axis=0))
-
     # Transformation into Loudness
     # ----------------------------
     # Section 5.1.8 Equations 23 & 24 ECMA-418-2:2025
@@ -332,7 +391,7 @@ def shm_basis_loudness(signal_segmented, band_centre_freq=None):
                                                 ** (np.diff(v)/a), axis=-1))
 
     # Section 5.1.9 Equation 25 ECMA-418-2:2025
-    if band_centre_freq is not None and signal_segmented.ndim < 3:
+    if band_centre_freq is not None and block_rms.ndim < 2:
         # half-Bark critical band basis loudness
         basis_loudness = band_loudness - loud_thresh[band_centre_freq == band_centre_freqs]
         basis_loudness[basis_loudness < 0] = 0
@@ -341,8 +400,9 @@ def shm_basis_loudness(signal_segmented, band_centre_freq=None):
         basis_loudness = band_loudness - np.reshape(loud_thresh, (1, 53, 1))
         basis_loudness[basis_loudness < 0] = 0
     # end of if branch for determining basis loudness
-    return (signal_rect_seg, basis_loudness, block_rms)
-# end of shm_basis_loudness function
+
+    return basis_loudness
+# end of shm_basis_loudness_rms function
 
 
 # %% shm_outmid_ear_filter
@@ -925,6 +985,151 @@ def shm_downsample(ndArray, downsample=32):
     return targ_array
 
 
+# %% shm_block_chunks
+def shm_block_chunks(n_blocks, chunk_size=8):
+    """shm_block_chunks(n_blocks, chunk_size=8)
+
+    Divides the time blocks into chunks. Calculations with a small number of
+    blocks at a time need less memory, and are faster, because the arrays fit
+    in the processor cache.
+
+    Parameters
+    ----------
+    n_blocks : integer
+        Number of time blocks.
+
+    chunk_size : integer (default: 8)
+        Number of time blocks in each chunk. The last chunk also takes the
+        remaining blocks.
+
+    Returns
+    -------
+    chunks : list of slices
+        Indices of the time blocks in each chunk.
+
+    Notes
+    -----
+    To get exactly the same results as for all blocks at once, chunk_size must
+    be a multiple of 8, and the remaining blocks must not have a chunk of their
+    own. The FFT functions transform 8, 4 or 2 blocks together if they can, so
+    with other chunks the last digits can be different.
+
+    """
+    l_starts = range(0, max(n_blocks - chunk_size, 0) + 1, chunk_size)
+    chunks = [slice(l_start, l_start + chunk_size) for l_start in l_starts]
+    chunks[-1] = slice(l_starts[-1], n_blocks)
+
+    return chunks
+# end of shm_block_chunks function
+
+
+# %% shm_signal_blocks
+def shm_signal_blocks(signal, block_size, overlap=0, i_start=0,
+                      end_shrink=False):
+    """shm_signal_blocks(signal, block_size, overlap=0, i_start=0,
+                         end_shrink=False)
+
+    Returns access to the same overlapped blocks as shm_signal_segment, without
+    a copy of the signal for all blocks (which takes a lot of memory). Selected
+    blocks are obtained as signal_blocks[i_blocks[selection]], arranged as
+    [blocks, samples].
+
+    Parameters
+    ----------
+    signal, block_size, overlap, i_start, end_shrink
+        See shm_signal_segment.
+
+    Returns
+    -------
+    signal_blocks : 2D array
+        View of the signal, in which row i is the block that starts at sample
+        i_start + i.
+
+    i_blocks : 1D array of integers
+        Indices of the first sample of each block, relative to i_start (the
+        same as i_blocks_out of shm_signal_segment).
+
+    """
+
+    # %% Signal processing
+
+    _, n_blocks, excess_signal = shm_signal_segment_blocks(signal,
+                                                           block_size=block_size,
+                                                           overlap=overlap,
+                                                           i_start=i_start,
+                                                           end_shrink=end_shrink)
+    i_blocks = np.arange(n_blocks)*int((1 - overlap)*block_size)
+    if end_shrink and excess_signal:
+        # the last block has an increased overlap
+        i_blocks[-1] = signal.size - i_start - block_size
+
+    return sliding_window_view(signal[i_start:], block_size), i_blocks
+# end of shm_signal_blocks function
+
+
+# %% shm_block_envelopes
+def shm_block_envelopes(signal, block_size, overlap=0, i_start=0,
+                        downsample=32):
+    """shm_block_envelopes(signal, block_size, overlap=0, i_start=0,
+                           downsample=32)
+
+    Returns the downsampled envelopes (magnitude of the Hilbert transform) of
+    the overlapped blocks of a signal. The values are identical to those of
+
+        signal_segmented, i_blocks_out = shm_signal_segment(signal, block_size,
+                                                            overlap, i_start,
+                                                            end_shrink=True)
+        shm_downsample(np.abs(hilbert(signal_segmented, axis=0)), downsample)
+
+    but the blocks are transformed in small chunks, and the magnitude is only
+    calculated for the samples that are retained.
+
+    Parameters
+    ----------
+    signal : 1D array
+        Input signal.
+
+    block_size : integer
+        Block size in samples.
+
+    overlap : float (>=0, < 1, default: 0)
+        Proportion of overlap for each successive block.
+
+    i_start : integer (default: 0)
+        Sample index from which to start the segmentation.
+
+    downsample : integer (default: 32)
+        Downsampling factor for the envelopes.
+
+    Returns
+    -------
+    envelopes : 2D array
+        Downsampled envelopes, arranged as [samples, blocks].
+
+    i_blocks : 1D array of integers
+        Indices of the first sample of each block, relative to i_start.
+
+    """
+
+    # %% Signal processing
+
+    signal_blocks, i_blocks = shm_signal_blocks(signal, block_size=block_size,
+                                                overlap=overlap,
+                                                i_start=i_start,
+                                                end_shrink=True)
+
+    # (same samples as shm_downsample)
+    envelopes = np.empty((len(range(0, block_size - 1, downsample)),
+                          i_blocks.size), order='F')
+    for chunk in shm_block_chunks(i_blocks.size):
+        analytic = hilbert(signal_blocks[i_blocks[chunk]], axis=1)
+        envelopes[:, chunk] = np.abs(analytic[:, 0:-1:downsample].copy()).T
+    # end of for loop over chunks of blocks
+
+    return envelopes, i_blocks
+# end of shm_block_envelopes function
+
+
 # %% shm_dimensional
 def shm_dimensional(ndArray, target_dim=2, where='last'):
     """shm_dimensional(ndArray, target_dim=2, where='last')
@@ -1110,7 +1315,7 @@ def shm_round(vals, decimals=0):
         Rounded values.
 
     """
-    return np.round(vals + 10**(-vals.astype(str).size - 1), decimals)
+    return np.round(vals + 10**(-vals.size - 1), decimals)
 
 
 # %% shm_rms
@@ -1362,17 +1567,19 @@ def shm_mov_median(vals, win_len, axis=0):
     # med_fwd[i] = median(vals[i - win_len + 1:i + 1])
     med_fwd = bn.move_median(vals, window=win_len, min_count=1, axis=axis)
     # leading (anti-causal) moving median with shrinking window at the end,
-    # obtained by applying the trailing filter to the flipped array:
-    # med_bwd[i] = median(vals[i:i + win_len])
-    med_bwd = np.flip(bn.move_median(np.flip(vals, axis=axis), window=win_len,
-                                     min_count=1, axis=axis), axis=axis)
+    # obtained by applying the trailing filter to the flipped array. This is
+    # only needed for the final half points, i.e. for the last win_len values:
+    # med_bwd[i] = median(vals_end[i:])
+    vals_end = np.take(vals, np.arange(n - win_len, n), axis=axis)
+    med_bwd = np.flip(bn.move_median(np.flip(vals_end, axis=axis),
+                                     window=win_len, min_count=1, axis=axis),
+                      axis=axis)
 
     # centred median: for c <= n - 1 - half, median(vals[c - half:c + half + 1])
     # = med_fwd[c + half] (which also shrinks correctly at the start); for the
-    # final half points, = med_bwd[c - half] (which shrinks correctly at the
-    # end)
+    # final half points, = med_bwd (which shrinks correctly at the end)
     med_vals = np.concatenate((np.take(med_fwd, np.arange(half, n), axis=axis),
-                               np.take(med_bwd, np.arange(n - 2*half, n - half),
+                               np.take(med_bwd, np.arange(1, half + 1),
                                        axis=axis)), axis=axis)
 
     return med_vals
@@ -1505,9 +1712,11 @@ def shm_hsa_window_response(k_indices, mod_rate, block_size, samp_rate,
         The (zero-based) DFT bin indices k at which to evaluate the window
         response, k = 0, ..., K_L - 1.
 
-    mod_rate : float
+    mod_rate : float or array of floats
         The candidate modulation rate f_c,m [Hz] at which the window is
-        centred (may be zero, positive or negative).
+        centred (may be zero, positive or negative). The last dimension of an
+        array must have a length of 1, for the DFT bins. This also applies to
+        n_zeros_start and n_zeros_end.
 
     block_size : integer
         The downsampled analysis block size s~b (Section 9.1.2).
@@ -1533,9 +1742,9 @@ def shm_hsa_window_response(k_indices, mod_rate, block_size, samp_rate,
 
     Returns
     -------
-    window_response : 1D complex array
+    window_response : complex array
         The complex window response W_E,l,z,fc,m(k), the same length as
-        k_indices.
+        k_indices along the last dimension.
 
     Assumptions
     -----------
@@ -1596,8 +1805,8 @@ def shm_hsa(fc, spectrum_e, block_size, samp_rate, n_zeros_start, n_zeros_end,
 
     spectrum_e : 1D complex array
         The s~b-point complex DFT spectrum P_E,l,z(k) of the windowed,
-        downsampled envelope (Section 9.1.4 Equation 121), full length
-        (k = 0, ..., s~b - 1).
+        downsampled envelope (Section 9.1.4 Equation 121), with at least the
+        first 49 bins (k = 0, ..., 48).
 
     block_size : integer
         Downsampled analysis block size s~b (Section 9.1.2).
@@ -1683,43 +1892,100 @@ def shm_hsa(fc, spectrum_e, block_size, samp_rate, n_zeros_start, n_zeros_end,
 
     """
 
-    # %% Define constants
-
-    fc = np.atleast_1d(np.asarray(fc, dtype=float))
-    mc = fc.size  # number of non-zero candidate spectral line pairs
-    n_cols = 2*mc + 1  # number of unknowns/columns, size of x [2Mc + 1]
-
-    # Section 9.1.4 Equation 125 [Delta f] and [K_L]
-    # (np.floor(x + 0.5) reproduces the standard's rounding to the nearest
-    # integer, half away from zero, for the non-negative argument here)
-    delta_f = samp_rate/block_size
-    kl = int(min(max(17, np.floor(np.max(np.abs(fc))/delta_f + 0.5) + 8), 49))
-
-    k_indices = np.arange(kl)  # zero-based DFT bin indices used in the fit
-
     # %% Signal processing
 
-    # Section 9.1.4 Equation 126 - build the matrix of window response
-    # column vectors W = (W_1, ..., W_2Mc+1)
-    w = np.zeros((kl, n_cols), dtype=complex)
+    fc = np.atleast_1d(np.asarray(fc, dtype=float))
+    window_zero = shm_hsa_window_response(np.arange(49), 0.0, block_size,
+                                          samp_rate, n_zeros_start, n_zeros_end,
+                                          epsilon)
+    p_hat, err_lz = shm_hsa_batch(fc[np.newaxis, :], np.array([0]),
+                                  spectrum_e[np.newaxis, :],
+                                  window_zero[np.newaxis, :], block_size,
+                                  samp_rate, np.array([n_zeros_start]),
+                                  np.array([n_zeros_end]), epsilon)
 
-    # constant (DC) part, i = 1 [W_E,l,z,0(k)]
-    w[:, 0] = shm_hsa_window_response(k_indices, 0.0, block_size, samp_rate,
-                                      n_zeros_start, n_zeros_end, epsilon)
+    return p_hat[0], err_lz[0]
+# end of shm_hsa function
 
-    for m_line in range(mc):
-        window_pos = shm_hsa_window_response(k_indices, fc[m_line], block_size,
-                                             samp_rate, n_zeros_start,
-                                             n_zeros_end, epsilon)
-        window_neg = shm_hsa_window_response(k_indices, -fc[m_line], block_size,
-                                             samp_rate, n_zeros_start,
-                                             n_zeros_end, epsilon)
 
-        # Equation 128 [W+_E,l,z,fc,m(k)], i = 2m
-        w[:, 2*m_line + 1] = window_pos + window_neg
+# %% shm_hsa_batch
+def shm_hsa_batch(fc, i_blocks, spectra_e, window_zero, block_size, samp_rate,
+                  n_zeros_start, n_zeros_end, epsilon=1e-12, executor=None):
+    """shm_hsa_batch(fc, i_blocks, spectra_e, window_zero, block_size,
+                     samp_rate, n_zeros_start, n_zeros_end, epsilon=1e-12,
+                     executor=None)
 
-        # Equation 129 [W-_E,l,z,fc,m(k)], conjugated per Equation 126, i = 2m+1
-        w[:, 2*m_line + 2] = np.conj(window_pos - window_neg)
+    Calculates the High-resolution Spectral Analysis (HSA, see shm_hsa) for
+    many independent linear systems at once, which avoids the overhead of a
+    very large number of function calls with very small arrays. The systems can
+    belong to different time blocks and critical bands. The result for a system
+    does not depend on the other systems.
+
+    Parameters
+    ----------
+    fc : 2D array
+        Candidate modulation rates [Hz], arranged as [systems, lines].
+
+    i_blocks : 1D array of integers
+        Row of the following arrays (time block and critical band) to which
+        each system belongs.
+
+    spectra_e : 2D complex array
+        DFT spectra P_E,l,z(k) of the windowed, downsampled envelopes
+        (Section 9.1.4 Equation 121), arranged as [blocks, bins], with at least
+        the first 49 bins.
+
+    window_zero : 2D complex array
+        Window responses for the constant part W_E,l,z,0(k) (see
+        shm_hsa_window_response, with a modulation rate of zero), arranged as
+        [blocks, bins].
+
+    block_size : integer
+        Downsampled analysis block size s~b (Section 9.1.2).
+
+    samp_rate : float
+        Downsampled analysis sample rate r~s (Section 9.1.2).
+
+    n_zeros_start : 1D array of integers
+        Number of zeros at the start of the envelope analysis window,
+        n_zb,l,z, for each block.
+
+    n_zeros_end : 1D array of integers
+        Number of zeros at the end of the envelope analysis window,
+        n_ze,l,z, for each block.
+
+    epsilon : float (default: 1e-12)
+        Small constant substituted for the standard's epsilon_0 (see
+        shm_hsa_window_response).
+
+    executor : concurrent.futures.Executor or None (default: None)
+        Thread pool used to solve large groups of systems in parallel.
+
+    Returns
+    -------
+    p_hat : 2D complex array
+        The HSA-estimated complex spectral amplitudes (see shm_hsa), arranged
+        as [systems, Mc + 1].
+
+    err_lz : 1D array
+        The HSA error function value E_l,z(fc) for each system (Section 9.1.4
+        Equation 135).
+
+    """
+
+    # %% Define constants
+
+    n_systems, mc = fc.shape
+    n_cols = 2*mc + 1  # number of unknowns/columns, size of x [2Mc + 1]
+    max_group = 1024  # systems solved together (their arrays fit in the cache)
+
+    # Section 9.1.4 Equation 125 [Delta f] and [K_L] for each system
+    # (np.floor(x + 0.5) reproduces the standard's rounding to the nearest
+    # integer, half away from zero, for the non-negative argument here; fmax
+    # and fmin give a valid size for nan)
+    delta_f = samp_rate/block_size
+    kl_systems = np.floor(np.max(np.abs(fc), axis=1)/delta_f + 0.5) + 8
+    kl_systems = np.fmin(np.fmax(17, kl_systems), 49).astype(int)
 
     # Section 9.1.4 Equations 132-133 - index sets I_R (and, by the same
     # definition, J_R) identifying which columns are treated as the 'real'
@@ -1730,49 +1996,104 @@ def shm_hsa(fc, spectrum_e, block_size, samp_rate, n_zeros_start, n_zeros_end,
     is_real_col[1::2] = True
     same_bucket = is_real_col[:, np.newaxis] == is_real_col[np.newaxis, :]
 
-    # Section 9.1.4 Equation 131 - symmetric matrix A
-    # (the formula for a_ij is symmetric under exchange of i and j in both
-    # branches, so the full matrix can be built directly without separately
-    # enforcing symmetry)
-    wr = np.real(w)
-    wi = np.imag(w)
-    a = ((wr.T@wr + wi.T@wi)*same_bucket
-         + (wi.T@wr + wr.T@wi)*(~same_bucket))
+    # %% Signal processing
 
-    # Section 9.1.4 Equation 134 - vector b
-    spectrum_ek = spectrum_e[:kl]  # PE,l,z(k) at the KL bins used
-    pe_r = np.real(spectrum_ek)
-    pe_i = np.imag(spectrum_ek)
+    p_hat = np.empty((n_systems, mc + 1), dtype=complex)
+    err_lz = np.empty(n_systems)
 
-    b = np.zeros(n_cols)
-    b[is_real_col] = wr[:, is_real_col].T@pe_r + wi[:, is_real_col].T@pe_i
-    b[~is_real_col] = wr[:, ~is_real_col].T@pe_i + wi[:, ~is_real_col].T@pe_r
+    def solve_group(i_group):
+        """Solves a group of systems that use the same number of DFT bins"""
+        kl = kl_systems[i_group[0]]
+        i_blocks_group = i_blocks[i_group]
+        n_zb = n_zeros_start[i_blocks_group, np.newaxis]
+        n_ze = n_zeros_end[i_blocks_group, np.newaxis]
 
-    # Section 9.1.4 Equation 130 - solve A*x = b
-    # (a numerical robustness safeguard, not specified by the standard: fall
-    # back to the minimum-norm least-squares solution if A is close to
-    # singular, which can occur for pathological candidate frequency sets)
-    try:
+        # Section 9.1.4 Equation 126 - build the matrices of window response
+        # column vectors W = (W_1, ..., W_2Mc+1), arranged as [systems, bins,
+        # columns]
+        w = np.empty((i_group.size, kl, n_cols), dtype=complex)
+
+        # constant (DC) part, i = 1 [W_E,l,z,0(k)]
+        w[:, :, 0] = window_zero[i_blocks_group, :kl]
+
+        for m_line in range(mc):
+            fc_line = fc[i_group, m_line, np.newaxis]
+            (window_pos,
+             window_neg) = shm_hsa_window_response(np.arange(kl),
+                                                   np.stack((fc_line, -fc_line)),
+                                                   block_size, samp_rate,
+                                                   n_zb, n_ze, epsilon)
+
+            # Equation 128 [W+_E,l,z,fc,m(k)], i = 2m
+            w[:, :, 2*m_line + 1] = window_pos + window_neg
+
+            # Equation 129 [W-_E,l,z,fc,m(k)], conjugated per Equation 126, i = 2m+1
+            w[:, :, 2*m_line + 2] = np.conj(window_pos - window_neg)
+
+        # Section 9.1.4 Equation 131 - symmetric matrices A
+        # (the formula for a_ij is symmetric under exchange of i and j in both
+        # branches, so the full matrix can be built directly without separately
+        # enforcing symmetry)
+        wr = np.real(w)
+        wi = np.imag(w)
+        a = ((wr.mT@wr + wi.mT@wi)*same_bucket
+             + (wi.mT@wr + wr.mT@wi)*(~same_bucket))
+
+        # Section 9.1.4 Equation 134 - vectors b
+        # (the last digits of the matrix products depend on the memory layout:
+        # np.ascontiguousarray makes them independent of the number of systems)
+        spectra_ek = np.ascontiguousarray(spectra_e[i_blocks_group, :kl])  # PE,l,z(k) at the KL bins used
+        pe_r = np.real(spectra_ek)[:, :, np.newaxis]
+        pe_i = np.imag(spectra_ek)[:, :, np.newaxis]
+        b = np.empty((i_group.size, n_cols, 1))
+        b[:, is_real_col] = (np.ascontiguousarray(wr[:, :, is_real_col].mT)@pe_r
+                             + np.ascontiguousarray(wi[:, :, is_real_col].mT)@pe_i)
+        b[:, ~is_real_col] = (np.ascontiguousarray(wr[:, :, ~is_real_col].mT)@pe_i
+                              + np.ascontiguousarray(wi[:, :, ~is_real_col].mT)@pe_r)
+
+        # Section 9.1.4 Equation 130 - solve A*x = b
+        # (a numerical robustness safeguard, not specified by the standard: fall
+        # back to the minimum-norm least-squares solution if A is close to
+        # singular, which can occur for pathological candidate frequency sets)
         rcond_a = 1/np.linalg.cond(a, p=1)
-    except np.linalg.LinAlgError:
-        rcond_a = 0.0
-    if not np.isfinite(rcond_a) or rcond_a < 1e3*np.finfo(float).eps:
-        x = np.linalg.pinv(a)@b
-    else:
-        x = np.linalg.solve(a, b)
+        is_regular = np.isfinite(rcond_a) & (rcond_a >= 1e3*np.finfo(float).eps)
+        if np.all(is_regular):
+            x = np.linalg.solve(a, b)
+        else:
+            x = np.empty_like(b)
+            x[is_regular] = np.linalg.solve(a[is_regular], b[is_regular])
+            x[~is_regular] = np.linalg.pinv(a[~is_regular])@b[~is_regular]
 
-    # Section 9.1.4 Equation 135 - error function
-    # (a_ii*x_i^2 summed with 2*sum_{i<j}(a_ij*xi*xj) is exactly x'*A*x for
-    # symmetric A, giving a compact, fully vectorised equivalent of Formula
-    # (135))
-    err_lz = np.sum(np.abs(spectrum_ek)**2) + x@a@x - 2*b@x
+        # Section 9.1.4 Equation 135 - error function
+        # (a_ii*x_i^2 summed with 2*sum_{i<j}(a_ij*xi*xj) is exactly x'*A*x for
+        # symmetric A, giving a compact, fully vectorised equivalent of Formula
+        # (135))
+        err_lz[i_group] = (np.sum(np.abs(spectra_ek)**2, axis=1)
+                           + (x.mT@a@x)[:, 0, 0] - (2*b.mT@x)[:, 0, 0])
 
-    # Section 9.1.4 Equation 123 (inverted) - recover the complex spectral
-    # amplitudes from the solution vector x, as TWO-SIDED line amplitudes
-    # phat_fc,m = x_2m + j*x_2m+1 (see the Note in the function help)
-    p_hat = np.zeros(mc + 1, dtype=complex)
-    p_hat[0] = x[0]  # [phat_0,l,z], real-valued
-    p_hat[1:] = x[1::2] + 1j*x[2::2]  # [phat_fc,m,l,z], two-sided line amplitude
+        # Section 9.1.4 Equation 123 (inverted) - recover the complex spectral
+        # amplitudes from the solution vectors x, as TWO-SIDED line amplitudes
+        # phat_fc,m = x_2m + j*x_2m+1 (see the Note in shm_hsa)
+        p_hat[i_group, 0] = x[:, 0, 0]  # [phat_0,l,z], real-valued
+        p_hat[i_group, 1:] = x[:, 1::2, 0] + 1j*x[:, 2::2, 0]  # [phat_fc,m,l,z], two-sided line amplitude
+    # end of solve_group function
+
+    # the matrices of a group must have the same size: the systems are grouped
+    # by the number of DFT bins
+    groups = []
+    for kl in np.unique(kl_systems):
+        i_kl = np.flatnonzero(kl_systems == kl)
+        groups += np.split(i_kl, range(max_group, i_kl.size, max_group))
+
+    if executor is not None:
+        # (threads are only faster for large groups: for small groups, most of
+        # the time is taken by the Python interpreter)
+        is_large = [i_group.size >= max_group//2 for i_group in groups]
+        list(executor.map(solve_group, itertools.compress(groups, is_large)))
+        groups = [i_group for i_group in groups if i_group.size < max_group//2]
+
+    for i_group in groups:
+        solve_group(i_group)
 
     return p_hat, err_lz
-# end of shm_hsa function
+# end of shm_hsa_batch function
