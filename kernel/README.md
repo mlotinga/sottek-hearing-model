@@ -16,7 +16,7 @@ A wheel that is built with `pip wheel ./kernel --no-deps` can be installed on ot
 
 The kernel calculates each value with the same operations, in the same order, as NumPy and SciPy, so that all digits are the same. It is faster because it calculates several time blocks or critical bands at once, keeps their data in the processor cache, and leaves out values that are not used afterwards (for example, 31 of 32 samples of the envelopes).
 
-Whether the last digits are the same also depends on the installed versions of NumPy and SciPy. When the kernel is imported, each function is compared with NumPy and SciPy (this takes about 0.04 s), and is only used if all values are equal. NumPy and SciPy are used instead
+Whether the last digits are the same also depends on the installed versions of NumPy and SciPy. When the kernel is imported, each function is compared with NumPy and SciPy (this takes about 0.04 s), and is only used if all values are equal. For Windows, SciPy is compiled with other functions for the sine and cosine than NumPy, so a few factors in its FFT have another last digit. The kernel then reads these factors from SciPy (this takes about 0.3 s). NumPy and SciPy are used instead
 
 - for the envelopes, with SciPy 1.18 (which has another FFT),
 - for signals with infinite or undefined values.

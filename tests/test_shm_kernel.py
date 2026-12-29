@@ -11,6 +11,7 @@ Requirements
 ------------
 pytest
 numpy
+scipy
 sottek_hearing_model_kernel
 
 """
@@ -18,6 +19,7 @@ sottek_hearing_model_kernel
 # %% Import block
 import pytest  # pyright: ignore[reportMissingImports]
 import numpy as np
+from scipy.signal import hilbert
 from sottek_hearing_model import (shm_tonality_ecma, shm_loudness_ecma,
                                   shm_roughness_ecma, shm_fluctuation_ecma)
 from sottek_hearing_model.shm_subs import shm_kernel
@@ -84,6 +86,26 @@ def test_shm_kernel_selection(monkeypatch):
     # switched off
     monkeypatch.setenv("SHM_KERNEL", "0")
     assert shm_kernel(name) is None
+
+
+# %% test_shm_kernel_scipy_factors
+@pytest.mark.parametrize("n", [16384, 65536])
+def test_shm_kernel_scipy_factors(n):
+    factors = kernel.scipy_factors(n)
+
+    assert np.allclose(factors, np.exp(2j*np.pi*np.arange(n)/n), rtol=0, atol=1e-15)
+
+    # the envelopes are the same with the factors that are read from SciPy
+    analytic_blocks = kernel.functions.get("analytic_blocks")
+    if analytic_blocks is None:
+        pytest.skip("SciPy has another FFT")
+    signal = noise_and_tone(n + 1000)
+    i_blocks = np.array([0, 300, 1000])
+    analytic_blocks.__self__.set_scipy_factors(factors)
+    analytic = analytic_blocks(signal, i_blocks, n, 32)
+    for l_block, i_start in enumerate(i_blocks):
+        assert np.array_equal(analytic[l_block],
+                              hilbert(signal[i_start:i_start + n])[::32])
 
 
 # %% test_shm_kernel_sizes

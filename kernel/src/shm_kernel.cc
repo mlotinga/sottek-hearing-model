@@ -46,7 +46,7 @@ namespace {
 using pocketfft::detail::arr;
 using pocketfft::detail::cfftp;
 using pocketfft::detail::cmplx;
-using pocketfft::detail::pocketfft_r;
+using pocketfft::detail::rfftp;
 
 // ---------------------------------------------------------------------------
 // Vector registers
@@ -98,11 +98,54 @@ template<class T, int id = 0> T *workspace(size_t size)
     return memory.data();
 }
 
-template<class Plan> const Plan &get_plan(size_t n)
+// The factors exp(2j*pi*k/n) of the FFT of SciPy, if they are not the same as
+// here. For Windows, SciPy is compiled with other functions for the sine and
+// cosine than NumPy and this kernel, so the last digit of a few factors differs.
+typedef std::vector<cmplx<double>> Factors;
+std::map<size_t, Factors> scipy_factors;
+
+void set_factors(cfftp<double> &plan, const Factors &factors)
 {
-    thread_local std::map<size_t, std::unique_ptr<Plan>> plans;
-    auto &plan = plans[n];
-    if (!plan) plan.reset(new Plan(n));
+    size_t l1 = 1;
+    for (auto &pass : plan.fact) {
+        const size_t ido = plan.length/(l1*pass.fct);
+        for (size_t j = 1; j < pass.fct; ++j)
+            for (size_t i = 1; i < ido; ++i)
+                pass.tw[(j - 1)*(ido - 1) + i - 1] = factors[j*l1*i];
+        l1 *= pass.fct;
+    }
+}
+
+void set_factors(rfftp<double> &plan, const Factors &factors)
+{
+    size_t l1 = 1;
+    for (auto &pass : plan.fact) {
+        const size_t ido = plan.length/(l1*pass.fct);
+        for (size_t j = 1; j < pass.fct; ++j)
+            for (size_t i = 1; i <= (ido - 1)/2; ++i) {
+                pass.tw[(j - 1)*(ido - 1) + 2*i - 2] = factors[j*l1*i].r;
+                pass.tw[(j - 1)*(ido - 1) + 2*i - 1] = factors[j*l1*i].i;
+            }
+        l1 *= pass.fct;
+    }
+}
+
+template<class Plan, bool as_scipy> std::map<size_t, std::unique_ptr<Plan>> &plans()
+{
+    thread_local std::map<size_t, std::unique_ptr<Plan>> plans_of_thread;
+    return plans_of_thread;
+}
+
+template<class Plan, bool as_scipy = false> const Plan &get_plan(size_t n)
+{
+    auto &plan = plans<Plan, as_scipy>()[n];
+    if (!plan) {
+        std::unique_ptr<Plan> new_plan(new Plan(n));
+        const auto factors = scipy_factors.find(n);
+        if (as_scipy && factors != scipy_factors.end())
+            set_factors(*new_plan, factors->second);
+        plan = std::move(new_plan);
+    }
     return *plan;
 }
 
@@ -348,8 +391,8 @@ bool analytic_blocks(const double *signal, const int64_t *i_blocks,
             || block_size < 64 || step > block_size)
         return false;
 
-    const ComplexPlan &plan = get_plan<ComplexPlan>(block_size);
-    const auto &real_plan = get_plan<pocketfft_r<double>>(block_size);
+    const ComplexPlan &plan = get_plan<ComplexPlan, true>(block_size);
+    const auto &real_plan = get_plan<rfftp<double>, true>(block_size);
     const size_t n_out = block_size/step;
     const size_t half = block_size/2;
     // (k_first, k_first + k_step... includes a multiple of step)
@@ -422,7 +465,7 @@ void block_spectra(const double *signal, const int64_t *i_blocks, size_t n_block
                    size_t block_size, double *out)
 {
     const size_t n_fft = 2*block_size;
-    const auto &plan = get_plan<pocketfft_r<double>>(n_fft);
+    const auto &plan = get_plan<rfftp<double>>(n_fft);
     Lanes *data = workspace<Lanes, 0>(n_fft);
 
     for (size_t b = 0; b < n_blocks; b += n_lanes) {
@@ -452,7 +495,7 @@ void normalised_acf(const double *power_spectra, const double *signal,
 {
     const size_t n_fft = 2*block_size;
     const size_t n_all = block_size - n_lags + 1;  // samples used for all lags
-    const auto &plan = get_plan<pocketfft_r<double>>(n_fft);
+    const auto &plan = get_plan<rfftp<double>>(n_fft);
     Lanes *acf = workspace<Lanes, 0>(n_fft);
     Lanes *samples = workspace<Lanes, 1>(block_size);
     Lanes *first_sum = workspace<Lanes, 2>(n_lags);
@@ -626,6 +669,18 @@ SHM_API int shm_spectrum_peaks(const double *signals, int64_t signal_step,
     return status_of([=] {
         return spectrum_peaks(signals, signal_step, i_signals, n_signals, n_zeros,
                               n_samples, n_fft, max_peaks, n_peaks, k_peaks, peaks);
+    });
+}
+
+// To be called before the first use in other threads
+SHM_API int shm_set_scipy_factors(const double *factors, int64_t n)
+{
+    return status_of([=] {
+        const auto *first = reinterpret_cast<const cmplx<double> *>(factors);
+        scipy_factors[n] = Factors(first, first + n);
+        plans<ComplexPlan, true>().erase(n);
+        plans<rfftp<double>, true>().erase(n);
+        return true;
     });
 }
 

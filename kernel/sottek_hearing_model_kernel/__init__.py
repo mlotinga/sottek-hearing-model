@@ -27,9 +27,11 @@ functions : dict
 
 # %% Import block
 import ctypes
+from functools import cache
 from pathlib import Path
 
 import numpy as np
+from scipy.fft import fft
 from scipy.signal import hilbert, lfilter
 
 __all__ = ["functions"]
@@ -119,10 +121,18 @@ class Kernel:
         """
         signal, i_blocks = self.check_blocks(signal, i_blocks, block_size)
         analytic = np.empty((i_blocks.size, block_size//step), dtype=complex)
-        kernel = self if block_size <= 16384 else self.large_blocks
-        kernel.call("shm_analytic_blocks", signal, i_blocks, i_blocks.size,
-                    block_size, step, analytic)
+        self.for_block_size(block_size).call("shm_analytic_blocks", signal, i_blocks,
+                                             i_blocks.size, block_size, step, analytic)
         return analytic
+
+    def for_block_size(self, block_size):
+        """Returns the kernel that analytic_blocks uses for this block size"""
+        return self if block_size <= 16384 else self.large_blocks
+
+    def set_scipy_factors(self, factors):
+        """Sets the factors of the FFT in analytic_blocks (see scipy_factors)"""
+        self.for_block_size(factors.size).call("shm_set_scipy_factors", factors,
+                                               factors.size)
 
     def block_spectra(self, signal, i_blocks, block_size):
         """Returns the spectra of the blocks, padded to twice the length. The
@@ -188,6 +198,42 @@ class Kernel:
         return i_signals[np.nonzero(found)[0]], k_peaks[found], peaks[found]
 
 
+# %% scipy_factors
+@cache
+def scipy_factors(n):
+    """Returns the factors exp(2j*pi*k/n), with k = 0, 1... n - 1, that the FFT of
+    SciPy uses for the length n (16384 or 65536).
+
+    The last digits of a few factors depend on the functions for the sine and
+    cosine with which SciPy was compiled. For Windows, these are not the same as
+    for NumPy. PocketFFT multiplies two tables to get the factors, with the
+    values for k = 0, 1... m - 1, and for k = 0, m, 2*m... n/2. These values are
+    in the spectra of unit impulses, without any rounding.
+    """
+    def table_value(k, n):
+        if n == 65536 and k % 4 == 0 and (k < 512 or k % 512 == 0):
+            # (faster, and the same value: k/4 is in the tables for this length)
+            return table_value(k//4, 16384)
+        # (an impulse that only the first pass of the FFT multiplies by a factor)
+        k_bin = 4 if n == 16384 and k >= 2048 else 1
+        impulse = np.zeros(n, dtype=complex)
+        impulse[k//k_bin] = 1
+        return np.conj(fft(impulse)[k_bin])
+
+    m = int(np.sqrt(n))
+    table_1 = np.array([1] + [table_value(k, n) for k in range(1, m)])
+    table_2 = np.array([1] + [table_value(k, n) for k in range(m, n//2, m)] + [-1])
+
+    k = np.arange(n)
+    k_half = np.minimum(k, n - k)  # (the others are the conjugate values)
+    x, y = table_1[k_half % m], table_2[k_half//m]
+    factors = np.empty(n, dtype=complex)
+    factors.real = x.real*y.real - x.imag*y.imag
+    factors.imag = np.where(k == k_half, 1, -1)*(x.real*y.imag + x.imag*y.real)
+
+    return factors
+
+
 # %% Checks
 def check_filter_bands(kernel, rng):
     signal = rng.standard_normal(2000)
@@ -214,9 +260,16 @@ def check_analytic_blocks(kernel, rng):
     signal = rng.standard_normal(65536 + 2000)
     i_blocks = np.arange(3)*1000
 
-    return all(np.array_equal(kernel.analytic_blocks(signal, i_blocks, n, 32),
-                              hilbert([signal[i:i + n] for i in i_blocks])[:, ::32])
-               for n in (16384, 65536))
+    for n in (16384, 65536):
+        analytic = hilbert([signal[i:i + n] for i in i_blocks])[:, ::32]
+        if not np.array_equal(kernel.analytic_blocks(signal, i_blocks, n, 32),
+                              analytic):
+            kernel.set_scipy_factors(scipy_factors(n))
+            if not np.array_equal(kernel.analytic_blocks(signal, i_blocks, n, 32),
+                                  analytic):
+                return False
+
+    return True
 
 
 def check_acf(kernel, rng):
