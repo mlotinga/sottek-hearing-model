@@ -13,6 +13,15 @@ The package can be installed with pip:
 pip install sottek-hearing-model
 ```
 
+### Faster calculations (optional)
+An optional compiled kernel makes the calculations faster. The results are identical, and the package is used in the same way. The kernel is a separate package in the folder [kernel](https://github.com/mlotinga/sottek-hearing-model/tree/main/kernel), which can be installed for computers with a 64-bit Intel or AMD processor and a C++ compiler:
+
+```bash
+pip install "git+https://github.com/mlotinga/sottek-hearing-model#subdirectory=kernel"
+```
+
+It is used automatically if it is installed. Without it, all calculations are made with NumPy and SciPy.
+
 ## How to use
 After installing, the package functions can be imported as follows:
 

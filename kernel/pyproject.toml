@@ -1,0 +1,25 @@
+[project]
+name = "sottek-hearing-model-kernel"
+version = "0.1.0"
+description = "Optional compiled kernel for sottek-hearing-model"
+readme = "README.md"
+license = "GPL-3.0-only AND BSD-3-Clause"
+license-files = ["LICENSE-PocketFFT.txt"]
+authors = [
+    { name = "Zhenxian LI" }
+]
+requires-python = ">=3.11"
+dependencies = ["numpy>=2.2.6",
+                "scipy>=1.16.2"]
+
+[project.urls]
+Repository = "https://github.com/mlotinga/sottek-hearing-model"
+
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[tool.scikit-build]
+minimum-version = "0.10"
+wheel.packages = ["sottek_hearing_model_kernel"]
+wheel.py-api = "py3"  # the library does not depend on the Python version

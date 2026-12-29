@@ -102,7 +102,7 @@ The implementation follows the MATLAB code, which departs from the printed text 
 1. **Equation 127 phase term** (`shm_hsa_window_response`): exp(-j*pi*f_n(k)*(...)) is used in place of the printed exp(-j*2*pi*f_n(k)*(...)). Confirmed by closed-form derivation of the window DFT and by numerical comparison with a direct DFT (the unit test `test_shm_hsa_window_response` checks this to 1e-6 relative).
 2. **Equation 123 amplitude convention** (`shm_hsa`): the recovered spectral line amplitudes are two-sided line amplitudes (half the cosine amplitude), which is the convention required by Equations 159-160 and footnote 46; the literal inversion of Equation 123 gives one-sided amplitudes and overestimates fluctuation strength by a modulation-depth-dependent factor of 1.8 to 3.
 3. **Equation 144** (`shm_hsa_block`): the printed "- 1" offset in the centroid estimator is omitted, since it biases every Stage-1 candidate by one DFT bin (0.73 Hz).
-4. **Equation 152 step cap** (`shm_hsa_block`): 2e-1 Hz in place of the printed 2e-4 Hz, which with the 1/4 damping and 40-iteration limit would restrict the fine tuning to a total travel of 0.002 Hz.
+4. **Equation 152 step cap** (`shm_hsa_fine_tune`): 2e-1 Hz in place of the printed 2e-4 Hz, which with the 1/4 damping and 40-iteration limit would restrict the fine tuning to a total travel of 0.002 Hz.
 5. **Section 9.1.8 interpretation** (`shm_hsa_block`): a harmonic complex of assumed order 2 or 3 is only accepted if one of the detected components lies at its fundamental (ratio 1 within 4 %).
 
 One further point concerns a convention rather than the standard's equations:

@@ -44,12 +44,16 @@ PARTICULAR PURPOSE.
 """
 
 # %% Import block
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext as does_not_raise  # pyright: ignore[reportMissingImports]
 import pytest  # pyright: ignore[reportMissingImports]
 import numpy as np
-from sottek_hearing_model.shm_fluctuation_ecma import shm_fluctuation_ecma
+from sottek_hearing_model.shm_fluctuation_ecma import (shm_fluctuation_ecma,
+                                                       shm_hsa_fine_tune,
+                                                       shm_hsa_pipeline)
 from sottek_hearing_model.shm_reference_signals import shm_generate_ref_signals
-from sottek_hearing_model.shm_subs import (shm_hsa, shm_hsa_window_response,
+from sottek_hearing_model.shm_subs import (shm_hsa, shm_hsa_batch,
+                                           shm_hsa_window_response,
                                            shm_fluct_weight, shm_loud_nonlin,
                                            shm_mov_median)
 
@@ -254,6 +258,142 @@ def test_shm_hsa_multi_line():
     assert np.real(p_hat[0]) == pytest.approx(0.04, rel=1e-6)
     assert np.abs(p_hat[1:]) == pytest.approx(true_amps/2, rel=1e-6)
     assert np.angle(p_hat[1:]) == pytest.approx(true_phi, abs=1e-6)
+
+
+# the next functions and tests are for many blocks at once
+
+def _window_zero(n_zb, n_ze):
+    """Window responses for the constant part, arranged as [blocks, bins]"""
+    return shm_hsa_window_response(np.arange(49), 0.0, BLOCK_SIZE1500,
+                                   SAMP_RATE1500, n_zb[:, np.newaxis],
+                                   n_ze[:, np.newaxis])
+
+
+# Note: the following tests compare with ==, because the functions are meant to
+# give exactly the same values. If one of them fails after an update of NumPy or
+# SciPy, and only the last digits are different, the libraries round
+# differently, and pytest.approx can be used instead.
+
+# %% test_shm_hsa_batch
+@pytest.mark.parametrize("n_lines", [1, 2, 3, 5])
+def test_shm_hsa_batch(n_lines):
+    # solving many systems at once must give the same values as calling shm_hsa
+    # for each system
+    rng = np.random.default_rng(0)
+    n_blocks = 20
+    n_zb = rng.integers(0, 600, n_blocks)
+    n_ze = rng.integers(0, 600, n_blocks)
+    spectra_e = np.array([_windowed_spectrum(rng.random(BLOCK_SIZE1500),
+                                             n_zb[i_block], n_ze[i_block])
+                          for i_block in range(n_blocks)])
+    n_systems = 1500
+    i_blocks = rng.integers(0, n_blocks, n_systems)
+    fc = rng.uniform(0.1, 32, (n_systems, n_lines))
+    fc[:1100] /= 5  # a large group with the same number of DFT bins
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        p_hat, err_lz = shm_hsa_batch(fc, i_blocks, spectra_e,
+                                      _window_zero(n_zb, n_ze), BLOCK_SIZE1500,
+                                      SAMP_RATE1500, n_zb, n_ze,
+                                      executor=executor)
+
+    for i_system, i_block in enumerate(i_blocks):
+        p_hat_ref, err_ref = shm_hsa(fc[i_system], spectra_e[i_block],
+                                     BLOCK_SIZE1500, SAMP_RATE1500,
+                                     n_zb[i_block], n_ze[i_block])
+        assert np.all(p_hat[i_system] == p_hat_ref)
+        assert err_lz[i_system] == err_ref
+
+
+# %% test_shm_hsa_batch_singular
+def test_shm_hsa_batch_singular():
+    # a singular system (equal modulation rates) must give the minimum-norm
+    # solution, and must not change the other systems
+    envelope = 0.05 + 0.02*np.cos(2*np.pi*4*np.arange(BLOCK_SIZE1500)/SAMP_RATE1500)
+    fc = np.array([[4.0, 9.0], [4.0, 4.0], [3.0, 5.0]])
+    n_zb = np.array([N_ZB])
+    n_ze = np.array([N_ZE])
+    inputs = (_windowed_spectrum(envelope)[np.newaxis, :],
+              _window_zero(n_zb, n_ze), BLOCK_SIZE1500, SAMP_RATE1500, n_zb, n_ze)
+
+    p_hat, err_lz = shm_hsa_batch(fc, np.zeros(3, dtype=int), *inputs)
+
+    assert np.abs(p_hat[1]) == pytest.approx([0.05, 0.005, 0.005], rel=1e-6)
+    for i_system in [0, 2]:
+        p_hat_ref, err_ref = shm_hsa_batch(fc[[i_system]], np.array([0]), *inputs)
+        assert np.all(p_hat[i_system] == p_hat_ref[0])
+        assert err_lz[i_system] == err_ref[0]
+
+
+# %% test_shm_hsa_fine_tune
+def test_shm_hsa_fine_tune():
+    # the fine tuning of many blocks at once must give the same values as the
+    # Newton iterations with shm_hsa for each block
+    t = np.arange(BLOCK_SIZE1500)/SAMP_RATE1500
+    mod_rates = np.array([1.2, 4.1, 7.7, 19.3])  # true modulation rates [Hz]
+    x0 = mod_rates + np.array([0.1, 1e-4, -0.3, 0.2])
+    n_blocks = x0.size
+    spectra_e = np.array([_windowed_spectrum(0.05 + 0.02*np.cos(2*np.pi*mod_rate*t
+                                                                + 0.7))
+                          for mod_rate in mod_rates])
+    n_zb = np.full(n_blocks, N_ZB)
+    n_ze = np.full(n_blocks, N_ZE)
+
+    fc_opt = shm_hsa_fine_tune(x0, np.arange(n_blocks), spectra_e,
+                               _window_zero(n_zb, n_ze), BLOCK_SIZE1500,
+                               SAMP_RATE1500, n_zb, n_ze)
+
+    assert fc_opt == pytest.approx(mod_rates, abs=1e-4)
+
+    for i_block in range(n_blocks):
+        xk = x0[i_block]
+        for k_iter in range(40):
+            e_mid, e_plus, e_minus = [shm_hsa(xk + dx, spectra_e[i_block],
+                                              BLOCK_SIZE1500, SAMP_RATE1500,
+                                              N_ZB, N_ZE)[1]
+                                      for dx in (0, 1e-5, -1e-5)]
+            d_e = (e_plus - e_minus)/(2*1e-5)
+            d2_e = (e_plus - 2*e_mid + e_minus)/1e-5**2
+            delta_x = 0.25*np.sign(d_e)*min(np.abs(d_e)/(np.abs(d2_e) + 1e-12),
+                                            2e-1)
+            xk = xk - delta_x
+            if np.abs(delta_x) <= 1e-7:
+                break
+        assert fc_opt[i_block] == xk
+
+
+# %% test_shm_hsa_pipeline
+def test_shm_hsa_pipeline():
+    # the results for a block must not depend on the other blocks
+    rng = np.random.default_rng(0)
+    t = np.arange(BLOCK_SIZE1500)/SAMP_RATE1500
+    mod_rates = np.array([0.0, 1.5, 2.7, 4.0, 6.3, 9.1])  # Hz (0: silence)
+    envelopes = [0.02*(mod_rate > 0)*(1 + 0.6*np.cos(2*np.pi*mod_rate*t)
+                                      + 0.3*np.cos(2*np.pi*2*mod_rate*t + 1)
+                                      + 0.1*rng.random(BLOCK_SIZE1500))
+                 for mod_rate in mod_rates]
+    spectra_e = np.array([_windowed_spectrum(envelope)[:49]
+                          for envelope in envelopes])
+    spectra_phi = np.abs(spectra_e)**2
+    mod_rate_initial = 0.25*2**((np.arange(1, 17) - 2)/3)
+
+    def run_pipeline(i_blocks):
+        n_blocks = len(i_blocks)
+        return shm_hsa_pipeline(spectra_e[i_blocks], spectra_phi[i_blocks],
+                                np.full(n_blocks, N_ZB),
+                                np.full(n_blocks, N_ZE),
+                                0.001*spectra_phi[i_blocks, 0],
+                                np.full(n_blocks, 1000.0),
+                                np.full(n_blocks, 0.01), BLOCK_SIZE1500,
+                                SAMP_RATE1500, mod_rate_initial)
+
+    results = np.array(run_pipeline(np.arange(mod_rates.size)))
+
+    assert np.all(results[:, 0] == 0)
+    assert results[3] == pytest.approx(mod_rates, rel=0.02)
+    for i_block in range(mod_rates.size):
+        assert np.all(np.array(run_pipeline([i_block]))[:, 0]
+                      == results[:, i_block])
 
 
 # %% test_shm_fluct_weight

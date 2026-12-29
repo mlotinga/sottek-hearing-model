@@ -36,6 +36,14 @@ shm_hsa_block : Runs the High-resolution Spectral Analysis (HSA) pipeline
                 analysis and HSA-based loudness) for a single time block and
                 critical band.
 
+shm_hsa_fine_tune : Runs the fine tuning of the dominant modulation rate (part
+                    of the HSA pipeline) for a set of time blocks and critical
+                    bands.
+
+shm_hsa_pipeline : Runs shm_hsa_block for a set of time blocks and critical
+                   bands, with the linear systems of all blocks solved
+                   together.
+
 Ownership and Quality Assurance
 -------------------------------
 Author: Mike JB Lotinga (m.j.lotinga@edu.salford.ac.uk)
@@ -65,7 +73,7 @@ import numpy as np
 import matplotlib as mpl
 from matplotlib import pyplot as plt
 from scipy.fft import (fft)
-from scipy.signal import (hilbert, find_peaks)
+from scipy.signal import find_peaks
 from scipy.interpolate import PchipInterpolator
 from sottek_hearing_model.shm_subs import (shm_dimensional,
                                            shm_resample,
@@ -73,19 +81,21 @@ from sottek_hearing_model.shm_subs import (shm_dimensional,
                                            shm_outmid_ear_filter,
                                            shm_auditory_filtbank,
                                            shm_signal_segment_blocks,
-                                           shm_signal_segment,
-                                           shm_downsample,
+                                           shm_block_chunks,
+                                           shm_block_envelopes,
                                            shm_mod_lowpass,
                                            shm_mov_median,
                                            shm_loud_nonlin,
                                            shm_fluct_weight,
-                                           shm_hsa,
+                                           shm_hsa_window_response,
+                                           shm_hsa_batch,
                                            shm_round, shm_rms,
                                            shm_in_check)
 from tqdm import tqdm
 from sottek_hearing_model.filters import weight_A_t
 from sottek_hearing_model.plotting_tools import create_figure, show_plot
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import multiprocessing
 import itertools
 
@@ -314,7 +324,7 @@ def shm_fluctuation_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
     # is applied via shm_fluct_weight using band_centre_freqs[z_band] directly
 
     # Section 9.1.7 - fine tuning (modified damped Newton method) parameters
-    # are defined in shm_hsa_block (Equations 149-152)
+    # are defined in shm_hsa_fine_tune (Equations 149-152)
 
     # Section 9.1.10 - threshold applied to A(l,z)
     a_threshold = 5.2519
@@ -389,7 +399,7 @@ def shm_fluctuation_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
         # --------------------------
         # Filter equalised signal using 53 1/2-overlapping Bark filters
         # according to Section 5.1.4.2 ECMA-418-2:2025
-        pn_omz = shm_auditory_filtbank(pn_om[:, chan])
+        pn_omz = shm_auditory_filtbank(pn_om[:, chan], n_cores=n_cores)
 
         # Note: At this stage, typical computer RAM limits impose a need to
         # loop through the critical bands rather than continue with a
@@ -496,56 +506,29 @@ def shm_fluctuation_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
 
         block_iter = range(n_blocks)
 
-        if n_cores > 1:
-            par_tasks = [(z, l) for z, l in itertools.product(band_iter,
-                                                             block_iter)
-                         if not quiet_block_init[l, z]]
-            with ThreadPoolExecutor(max_workers=n_cores) as executor:
-                results = executor.map(lambda p:
-                                       shm_env_window(p[0], p[1],
-                                                      quiet_periods[:, p[1], p[0]],
-                                                      env_med_weight[:, p[1], p[0]],
-                                                      num0_win_start_new[p[1], p[0]],
-                                                      num0_win_end_new[p[1], p[0]],
-                                                      block_size1500,
-                                                      quiet_zeros_min,
-                                                      win_end_lim,
-                                                      lin_reg_idx_shift,
-                                                      hilbert_margin),
-                                       par_tasks)
+        # (without threads: the operations are too short to benefit from them)
+        for z_band in band_iter:
+            for l_block in block_iter:
+                if quiet_block_init[l_block, z_band]:
+                    continue  # already flagged as an entire-block quieter period
 
-            for (z_band, l_block,
+                (z_band, l_block,
                  num0_win_start_band_block,
                  num0_win_end_band_block,
-                 quiet_block_band_block) in results:
+                 quiet_block_band_block) = shm_env_window(z_band, l_block,
+                                                          quiet_periods[:, l_block, z_band],
+                                                          env_med_weight[:, l_block, z_band],
+                                                          num0_win_start_new[l_block, z_band],
+                                                          num0_win_end_new[l_block, z_band],
+                                                          block_size1500,
+                                                          quiet_zeros_min,
+                                                          win_end_lim,
+                                                          lin_reg_idx_shift,
+                                                          hilbert_margin)
 
                 num0_win_start_final[l_block, z_band] = num0_win_start_band_block
                 num0_win_end_final[l_block, z_band] = num0_win_end_band_block
                 quiet_block[l_block, z_band] = quiet_block_band_block
-
-        else:  # no parallel processing: run in nested loop to save memory
-            for z_band in band_iter:
-                for l_block in block_iter:
-                    if quiet_block_init[l_block, z_band]:
-                        continue  # already flagged as an entire-block quieter period
-
-                    (z_band, l_block,
-                     num0_win_start_band_block,
-                     num0_win_end_band_block,
-                     quiet_block_band_block) = shm_env_window(z_band, l_block,
-                                                              quiet_periods[:, l_block, z_band],
-                                                              env_med_weight[:, l_block, z_band],
-                                                              num0_win_start_new[l_block, z_band],
-                                                              num0_win_end_new[l_block, z_band],
-                                                              block_size1500,
-                                                              quiet_zeros_min,
-                                                              win_end_lim,
-                                                              lin_reg_idx_shift,
-                                                              hilbert_margin)
-
-                    num0_win_start_final[l_block, z_band] = num0_win_start_band_block
-                    num0_win_end_final[l_block, z_band] = num0_win_end_band_block
-                    quiet_block[l_block, z_band] = quiet_block_band_block
 
         # Section 9.1.3.6 - quieter-period blocks (including those failing
         # the validity checks) have their window parameters set to s~b/2 and
@@ -563,8 +546,10 @@ def shm_fluctuation_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
         # High-resolution Spectral Analysis input spectra
         # -------------------------------------------------
         # Section 9.1.4 Equations 121-122 [P_E,l,z(k)], [Phi_E,l,z(k)]
+        # for k = 0, ..., 48, which are the only values used (Section 9.1.4
+        # Equation 125)
         env_spectra = np.asfortranarray(fft(envelopes*env_window_mat,
-                                            n=block_size1500, axis=0))
+                                            n=block_size1500, axis=0)[0:49, :, :])
         env_mag_sq_spectra = np.abs(env_spectra)**2
 
         # Section 9.1.5 Equation 143 threshold [max(0.001*Phi_E,l,z(0), Phi_Emin)]
@@ -577,82 +562,44 @@ def shm_fluctuation_ecma(p, samp_rate_in, axis=0, soundfield='free_frontal',
         # This part of the calculation is inherently adaptive (a
         # variable-dimension linear system is solved per block and per band,
         # with an iterative fine-tuning optimisation and harmonic-order
-        # search), so - consistent with the equivalent adaptive steps in
-        # shm_roughness_ecma.py (Sections 7.1.5.1 and 7.1.5.3) - it is
-        # implemented with nested loops over bands and blocks rather than
-        # parallelised across the whole array.
+        # search), so it is implemented for a single block and band in
+        # shm_hsa_block. The blocks and bands are independent of each other:
+        # they are processed together by shm_hsa_pipeline, so that the (very
+        # small, but very numerous) linear systems can be solved in groups.
 
         a_hat_mat = np.zeros([n_blocks, n_bands], order='F')  # [Ahat(l,z)], Equation 157
         power_sum_mat = np.zeros([n_blocks, n_bands], order='F')  # [phat_0^2 + 2*sum(A_i)], Equation 159 denominator (raw, unweighted power)
         n_hsa_mat = np.zeros([n_blocks, n_bands], order='F')  # [N'_HSA(l,z)], Equation 161
         fund_rate_mat = np.zeros([n_blocks, n_bands], order='F')  # [f_1(l,z)], Equation 156
 
+        # A(l,z) remains zero for the other blocks (quieter periods)
+        z_bands, l_blocks = np.nonzero(~quiet_block.T)
+        # (4096 blocks at a time, to limit the memory needed)
+        chunk_iter = shm_block_chunks(z_bands.size, chunk_size=4096)
+
         if wait_bar:
-            band_iter = tqdm(range(n_bands),
-                             desc="High-resolution spectral analysis")
-        else:
-            band_iter = range(n_bands)
+            chunk_iter = tqdm(chunk_iter,
+                              desc="High-resolution spectral analysis")
 
-        block_iter = range(n_blocks)
-
-        if n_cores > 1:
-            par_tasks = [(z, l) for z, l in itertools.product(band_iter,
-                                                             block_iter)
-                         if not quiet_block[l, z]]
-            with ThreadPoolExecutor(max_workers=n_cores) as executor:
-                results = executor.map(lambda p:
-                                       shm_hsa_block(p[0], p[1],
-                                                     env_spectra[:, p[1], p[0]],
-                                                     env_mag_sq_spectra[:49, p[1], p[0]],
-                                                     num0_win_start_final[p[1], p[0]],
-                                                     num0_win_end_final[p[1], p[0]],
-                                                     mod_spec_criterion[p[1], p[0]],
-                                                     band_centre_freqs[p[0]],
-                                                     loud_thresh[p[0]],
-                                                     block_size1500,
-                                                     samp_rate1500,
-                                                     mod_rate_initial,
-                                                     epsilon),
-                                       par_tasks)
-
-            for (z_band, l_block,
-                 a_hat_band_block,
-                 power_sum_band_block,
-                 n_hsa_band_block,
-                 fund_rate_band_block) in results:
-
-                a_hat_mat[l_block, z_band] = a_hat_band_block
-                power_sum_mat[l_block, z_band] = power_sum_band_block
-                n_hsa_mat[l_block, z_band] = n_hsa_band_block
-                fund_rate_mat[l_block, z_band] = fund_rate_band_block
-
-        else:  # no parallel processing: run in nested loop to save memory
-            for z_band in band_iter:
-                for l_block in block_iter:
-                    if quiet_block[l_block, z_band]:
-                        continue  # A(l,z) remains zero for this block (quieter period)
-
-                    (z_band, l_block,
-                     a_hat_band_block,
-                     power_sum_band_block,
-                     n_hsa_band_block,
-                     fund_rate_band_block) = shm_hsa_block(z_band, l_block,
-                                                           env_spectra[:, l_block, z_band],
-                                                           env_mag_sq_spectra[:49, l_block, z_band],
-                                                           num0_win_start_final[l_block, z_band],
-                                                           num0_win_end_final[l_block, z_band],
-                                                           mod_spec_criterion[l_block, z_band],
-                                                           band_centre_freqs[z_band],
-                                                           loud_thresh[z_band],
-                                                           block_size1500,
-                                                           samp_rate1500,
-                                                           mod_rate_initial,
-                                                           epsilon)
-
-                    a_hat_mat[l_block, z_band] = a_hat_band_block
-                    power_sum_mat[l_block, z_band] = power_sum_band_block
-                    n_hsa_mat[l_block, z_band] = n_hsa_band_block
-                    fund_rate_mat[l_block, z_band] = fund_rate_band_block
+        with (ThreadPoolExecutor(max_workers=n_cores) if n_cores > 1
+              else nullcontext()) as executor:
+            for chunk in chunk_iter:
+                z_set, l_set = z_bands[chunk], l_blocks[chunk]
+                (a_hat_mat[l_set, z_set],
+                 power_sum_mat[l_set, z_set],
+                 n_hsa_mat[l_set, z_set],
+                 fund_rate_mat[l_set, z_set]) = shm_hsa_pipeline(env_spectra[:, l_set, z_set].T,
+                                                                 env_mag_sq_spectra[:, l_set, z_set].T,
+                                                                 num0_win_start_final[l_set, z_set],
+                                                                 num0_win_end_final[l_set, z_set],
+                                                                 mod_spec_criterion[l_set, z_set],
+                                                                 band_centre_freqs[z_set],
+                                                                 loud_thresh[z_set],
+                                                                 block_size1500,
+                                                                 samp_rate1500,
+                                                                 mod_rate_initial,
+                                                                 epsilon,
+                                                                 executor)
 
         # Section 9.1.10 Equation 159 - scaling with HSA-based loudness,
         # completed here (requires max_z(N'_HSA(l,z)) across all bands for
@@ -902,24 +849,18 @@ def shm_fluct_envelopes(z_band, block_size, overlap, i_start, downsample,
     """
 
     # %% Signal processing
-    # Segmentation into blocks
-    # ------------------------
+    # Segmentation into blocks, envelope calculation and downsampling
+    # ---------------------------------------------------------------
 
     # Section 5.1.5 ECMA-418-2:2025
-    pn_lz, l_blocks_out = shm_signal_segment(pn_omz_band,
-                                             block_size=block_size,
-                                             overlap=overlap,
-                                             i_start=i_start,
-                                             end_shrink=True)
-
-    # Envelope calculation and downsampling
-    # -------------------------------------
     # Section 9.1.2 ECMA-418-2:2025
     # magnitude of Hilbert transform with downsample - Equation 119
     # [p(ntilde)_E,l,z]
-    band_envelopes = shm_downsample(np.abs(hilbert(pn_lz,
-                                                   axis=0)),
-                                    downsample=downsample)
+    band_envelopes, l_blocks_out = shm_block_envelopes(pn_omz_band,
+                                                       block_size=block_size,
+                                                       overlap=overlap,
+                                                       i_start=i_start,
+                                                       downsample=downsample)
 
     return (z_band, l_blocks_out, band_envelopes)
 # end of shm_fluct_envelopes function
@@ -1089,12 +1030,10 @@ def shm_env_window(z_band, l_block, quiet_periods_band_block,
 
 
 # %% multiprocessing helper function for the HSA pipeline
-def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
-                  n_zeros_end, mod_spec_criterion, band_centre_freq,
+def shm_hsa_block(spectrum_phi, mod_spec_criterion, band_centre_freq,
                   loud_thresh, block_size1500, samp_rate1500, mod_rate_initial,
                   epsilon=1e-12):
-    """shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
-                     n_zeros_end, mod_spec_criterion, band_centre_freq,
+    """shm_hsa_block(spectrum_phi, mod_spec_criterion, band_centre_freq,
                      loud_thresh, block_size1500, samp_rate1500,
                      mod_rate_initial, epsilon=1e-12)
 
@@ -1105,29 +1044,18 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
     (Section 9.1.7), harmonic analysis (Section 9.1.8), weighting of the
     harmonic complex (Section 9.1.9) and HSA-based loudness (Section 9.1.10).
 
+    This is a generator function, so that the caller (shm_hsa_pipeline) can
+    evaluate the HSA for many blocks at once. Where the HSA is needed (Section
+    9.1.4), it yields the candidate modulation rates as a 2D array, arranged as
+    [systems, lines], and receives the corresponding p_hat and err_lz (see
+    shm_hsa_batch). Where the fine tuning is needed, it yields the modulation
+    rate (a scalar), and receives the fine-tuned value (see shm_hsa_fine_tune).
+
     Parameters
     ----------
-    z_band : int
-        Critical band index.
-
-    l_block : int
-        Time block index.
-
-    spectrum_e : 1D complex array
-        The s~b-point complex DFT spectrum P_E,l,z(k) of the windowed,
-        downsampled envelope block (Section 9.1.4 Equation 121).
-
     spectrum_phi : 1D array
         The envelope power spectrum Phi_E,l,z(k) for k = 0, ..., 48
         (Section 9.1.4 Equation 122).
-
-    n_zeros_start : int
-        Number of zeros at the start of the envelope analysis window
-        [n_zb,l,z].
-
-    n_zeros_end : int
-        Number of zeros at the end of the envelope analysis window
-        [n_ze,l,z].
 
     mod_spec_criterion : float
         Threshold for the local maxima of the envelope power spectrum
@@ -1156,12 +1084,6 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
 
     Returns
     -------
-    z_band : int
-        Critical band index.
-
-    l_block : int
-        Time block index.
-
     a_hat : float
         Weighted sum of the harmonic complex [Ahat(l,z)] (Equation 157);
         zero if no modulation is retained for the block.
@@ -1185,33 +1107,8 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
     # DFT resolution Section 9.1.5 [Delta f]
     delta_f1500 = samp_rate1500/block_size1500
 
-    # Section 9.1.7 - fine tuning (modified damped Newton method) parameters
-    newton_dx = 1e-5  # finite-difference step [Delta x]
-    newton_max_it = 40  # Equation 152 maximum number of iterations
-    # Equation 152 maximum step size [Hz]
-    #
-    # CORRECTION relative to the printed standard: Equation 152 as typeset in
-    # ECMA-418-2:2025 caps the Newton step at 2*10^-4 Hz. With the 1/4 damping
-    # factor and the 40-iteration limit of Equation 152, the fine tuning can
-    # then move the modulation rate by at most 40*0.25*2e-4 = 0.002 Hz, which
-    # (i) is far smaller than the resolution of the initial estimates (Delta f
-    # = 0.732 Hz for Equation 144, and the 1/3-octave grid of the f_min
-    # candidates), so the optimisation almost never converges and simply
-    # stops after 40 cap-limited steps, and (ii) makes the rejection test
-    # |f_c,1,opt - f_c,imax| > 1.25*Delta f = 0.92 Hz in Section 9.1.7
-    # unreachable. Diagnostics on real recordings confirmed the cap is active
-    # in 77-87 % of all blocks (fine-tuned rates clustering at exactly
-    # f_i +/- 0.002 Hz). With the cap raised to 2*10^-1 Hz the optimisation
-    # converges, the rejection test becomes meaningful (maximum travel 2 Hz),
-    # and the agreement of the time-dependent specific fluctuation strength
-    # with reference results improves substantially on complex recordings
-    # (e.g. band-spectrum relative error reduced by about one third),
-    # with no effect on the calibration sinusoids (whose 4 Hz rate lies
-    # exactly on the candidate grid). The printed value is therefore treated
-    # as a typographical error in the exponent. As-written: newton_step_lim = 2e-4
-    newton_step_lim = 2e-1
-    newton_conv_tol = 1e-7  # Equation 152 convergence tolerance [Hz]
-    newton_reject_tol = 1.25*delta_f1500  # Section 9.1.7 rejection tolerance
+    # Section 9.1.7 - rejection tolerance of the fine tuning
+    newton_reject_tol = 1.25*delta_f1500
 
     # default outputs (no modulation retained for this block)
     a_hat = 0.0
@@ -1265,11 +1162,7 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
     # (i = 2,...,15) can be local minima; this is what the standard's
     # unqualified "local minima" means for a bounded, ordered set of
     # candidates.
-    err_hsa = np.zeros(mod_rate_initial.size)
-    for i_cand in range(mod_rate_initial.size):
-        _, err_hsa[i_cand] = shm_hsa(mod_rate_initial[i_cand], spectrum_e,
-                                     block_size1500, samp_rate1500,
-                                     n_zeros_start, n_zeros_end, epsilon)
+    _, err_hsa = yield mod_rate_initial[:, np.newaxis]
     is_local_min = np.zeros(mod_rate_initial.size, dtype=bool)
     is_local_min[1:-1] = ((err_hsa[1:-1] < err_hsa[:-2])
                           & (err_hsa[1:-1] < err_hsa[2:]))
@@ -1278,12 +1171,10 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
         if fp_candidates.size == 0:
             # Section 9.1.5 - no local maximum and no local minimum: no
             # modulation in this block
-            return (z_band, l_block, a_hat, power_sum, n_hsa, fund_rate)
+            return a_hat, power_sum, n_hsa, fund_rate
         # Section 9.1.5 - no local minimum: use all local maxima
         fc_final = np.sort(fp_candidates)
-        p_hat_all, _ = shm_hsa(fc_final, spectrum_e, block_size1500,
-                               samp_rate1500, n_zeros_start, n_zeros_end,
-                               epsilon)
+        (p_hat_all,), _ = yield fc_final[np.newaxis, :]
     else:
         err_candidates = err_hsa[is_local_min]
         freq_candidates = mod_rate_initial[is_local_min]
@@ -1294,28 +1185,18 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
 
         if fp_candidates.size == 0:
             fc_final = np.array([f_min])
-            p_hat_all, _ = shm_hsa(fc_final, spectrum_e, block_size1500,
-                                   samp_rate1500, n_zeros_start, n_zeros_end,
-                                   epsilon)
+            (p_hat_all,), _ = yield fc_final[np.newaxis, :]
         elif not np.any(id_dup):
             fc_final = np.sort(np.append(fp_candidates, f_min))
-            p_hat_all, _ = shm_hsa(fc_final, spectrum_e, block_size1500,
-                                   samp_rate1500, n_zeros_start, n_zeros_end,
-                                   epsilon)
+            (p_hat_all,), _ = yield fc_final[np.newaxis, :]
         else:
             # Case I: f_min plus all local maxima except duplicates
             fc_case_i = np.sort(np.append(fp_candidates[~id_dup], f_min))
-            p_hat_case_i, err_case_i = shm_hsa(fc_case_i, spectrum_e,
-                                               block_size1500, samp_rate1500,
-                                               n_zeros_start, n_zeros_end,
-                                               epsilon)
+            (p_hat_case_i,), (err_case_i,) = yield fc_case_i[np.newaxis, :]
 
             # Case II: all local maxima only
             fc_case_ii = np.sort(fp_candidates)
-            p_hat_case_ii, err_case_ii = shm_hsa(fc_case_ii, spectrum_e,
-                                                 block_size1500, samp_rate1500,
-                                                 n_zeros_start, n_zeros_end,
-                                                 epsilon)
+            (p_hat_case_ii,), (err_case_ii,) = yield fc_case_ii[np.newaxis, :]
 
             if err_case_i <= err_case_ii:
                 fc_final = fc_case_i
@@ -1336,7 +1217,7 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
     a_raw = np.abs(p_hat_all[1:])**2
     keep_final = a_raw > 0.05*np.max(a_raw)
     if not np.any(keep_final):
-        return (z_band, l_block, a_hat, power_sum, n_hsa, fund_rate)
+        return a_hat, power_sum, n_hsa, fund_rate
     fc_survive = fc_final[keep_final]
     a_raw_survive = a_raw[keep_final]
 
@@ -1349,27 +1230,7 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
     # Section 9.1.7 Equations 149-152 - fine tuning of the dominant
     # modulation rate (modified damped Newton method)
     x0 = fc_survive[i_max]
-    xk = x0
-    for k_iter in range(newton_max_it):
-        _, e_mid = shm_hsa(xk, spectrum_e, block_size1500, samp_rate1500,
-                           n_zeros_start, n_zeros_end, epsilon)
-        _, e_plus = shm_hsa(xk + newton_dx, spectrum_e, block_size1500,
-                            samp_rate1500, n_zeros_start, n_zeros_end, epsilon)
-        _, e_minus = shm_hsa(xk - newton_dx, spectrum_e, block_size1500,
-                             samp_rate1500, n_zeros_start, n_zeros_end, epsilon)
-
-        d_e = (e_plus - e_minus)/(2*newton_dx)  # Equation 149
-        d2_e = (e_plus - 2*e_mid + e_minus)/newton_dx**2  # Equation 150
-
-        # Equation 152
-        delta_x = 0.25*np.sign(d_e)*min(np.abs(d_e)/(np.abs(d2_e) + epsilon),
-                                        newton_step_lim)
-        xk = xk - delta_x  # Equation 151
-
-        if np.abs(delta_x) <= newton_conv_tol:
-            break
-    # end of for loop for Newton iterations
-    fc_opt = xk
+    fc_opt = yield x0
 
     if np.abs(fc_opt - x0) > newton_reject_tol:
         fc_opt = x0  # optimisation rejected, retain original estimate
@@ -1379,16 +1240,14 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
         # P_HSA and Atilde_imax accordingly (constant part plus one spectral
         # line pair, as used by the optimisation)
         fc_survive[i_max] = fc_opt
-        p_hat_opt, _ = shm_hsa(fc_opt, spectrum_e, block_size1500,
-                               samp_rate1500, n_zeros_start, n_zeros_end,
-                               epsilon)
+        (p_hat_opt,), _ = yield np.array([[fc_opt]])
         a_raw_survive[i_max] = np.abs(p_hat_opt[1])**2
         a_tilde_survive[i_max] = (a_raw_survive[i_max]
                                   * shm_fluct_weight(fc_opt, band_centre_freq)[0])
     # end of if branch for fine-tuning rejection
 
     if fc_opt < 0.125:
-        return (z_band, l_block, a_hat, power_sum, n_hsa, fund_rate)  # Section 9.1.7 - modulation discarded
+        return a_hat, power_sum, n_hsa, fund_rate  # Section 9.1.7 - modulation discarded
 
     # Section 9.1.8 Equations 153-156 - harmonic analysis
     # Test assumed orders o = 1, 2, 3 of fc_opt
@@ -1436,7 +1295,7 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
     # end of for loop over assumed orders
 
     if best_iset is None:
-        return (z_band, l_block, a_hat, power_sum, n_hsa, fund_rate)
+        return a_hat, power_sum, n_hsa, fund_rate
 
     # Section 9.1.8 - correct the modulation rates of the retained components
     # to exact integer multiples of the fundamental (the component already
@@ -1451,12 +1310,10 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
     # constant-part estimates
     p0_estimates = np.zeros(n_harm)
     a_raw_harm = np.zeros(n_harm)
+    p_hat_harm, _ = yield fc_harm_corrected[:, np.newaxis]
     for i_harm in range(n_harm):
-        p_hat_harm, _ = shm_hsa(fc_harm_corrected[i_harm], spectrum_e,
-                                block_size1500, samp_rate1500, n_zeros_start,
-                                n_zeros_end, epsilon)
-        p0_estimates[i_harm] = np.real(p_hat_harm[0])
-        a_raw_harm[i_harm] = np.abs(p_hat_harm[1])**2
+        p0_estimates[i_harm] = np.real(p_hat_harm[i_harm, 0])
+        a_raw_harm[i_harm] = np.abs(p_hat_harm[i_harm, 1])**2
     wlh_harm = shm_fluct_weight(fc_harm_corrected, band_centre_freq)
     a_tilde_harm = a_raw_harm*wlh_harm
     p0_final = np.mean(p0_estimates)
@@ -1481,5 +1338,220 @@ def shm_hsa_block(z_band, l_block, spectrum_e, spectrum_phi, n_zeros_start,
 
     fund_rate = fc1_fund
 
-    return (z_band, l_block, a_hat, power_sum, n_hsa, fund_rate)
+    return a_hat, power_sum, n_hsa, fund_rate
 # end of shm_hsa_block function
+
+
+# %% shm_hsa_fine_tune
+def shm_hsa_fine_tune(x0, i_blocks, spectra_e, window_zero, block_size1500,
+                      samp_rate1500, n_zeros_start, n_zeros_end,
+                      epsilon=1e-12, executor=None):
+    """shm_hsa_fine_tune(x0, i_blocks, spectra_e, window_zero, block_size1500,
+                         samp_rate1500, n_zeros_start, n_zeros_end,
+                         epsilon=1e-12, executor=None)
+
+    Runs the fine tuning of the dominant modulation rate (Section 9.1.7 of
+    ECMA-418-2:2025, modified damped Newton method) for a set of time blocks
+    and critical bands. The iterations are independent of each other: a block
+    is no longer calculated when it has converged.
+
+    Parameters
+    ----------
+    x0 : 1D array
+        Initial modulation rates [f_c,imax].
+
+    i_blocks : 1D array of integers
+        Row of the following arrays (time block and critical band) to which
+        each modulation rate belongs.
+
+    spectra_e, window_zero, block_size1500, samp_rate1500, n_zeros_start,
+    n_zeros_end, epsilon, executor
+        See shm_hsa_batch.
+
+    Returns
+    -------
+    xk : 1D array
+        Fine-tuned modulation rates [f_c,1,opt].
+
+    """
+
+    # %% Define constants
+
+    # Section 9.1.7 - fine tuning (modified damped Newton method) parameters
+    newton_dx = 1e-5  # finite-difference step [Delta x]
+    newton_max_it = 40  # Equation 152 maximum number of iterations
+    # Equation 152 maximum step size [Hz]
+    #
+    # CORRECTION relative to the printed standard: Equation 152 as typeset in
+    # ECMA-418-2:2025 caps the Newton step at 2*10^-4 Hz. With the 1/4 damping
+    # factor and the 40-iteration limit of Equation 152, the fine tuning can
+    # then move the modulation rate by at most 40*0.25*2e-4 = 0.002 Hz, which
+    # (i) is far smaller than the resolution of the initial estimates (Delta f
+    # = 0.732 Hz for Equation 144, and the 1/3-octave grid of the f_min
+    # candidates), so the optimisation almost never converges and simply
+    # stops after 40 cap-limited steps, and (ii) makes the rejection test
+    # |f_c,1,opt - f_c,imax| > 1.25*Delta f = 0.92 Hz in Section 9.1.7
+    # unreachable. Diagnostics on real recordings confirmed the cap is active
+    # in 77-87 % of all blocks (fine-tuned rates clustering at exactly
+    # f_i +/- 0.002 Hz). With the cap raised to 2*10^-1 Hz the optimisation
+    # converges, the rejection test becomes meaningful (maximum travel 2 Hz),
+    # and the agreement of the time-dependent specific fluctuation strength
+    # with reference results improves substantially on complex recordings
+    # (e.g. band-spectrum relative error reduced by about one third),
+    # with no effect on the calibration sinusoids (whose 4 Hz rate lies
+    # exactly on the candidate grid). The printed value is therefore treated
+    # as a typographical error in the exponent. As-written: newton_step_lim = 2e-4
+    newton_step_lim = 2e-1
+    newton_conv_tol = 1e-7  # Equation 152 convergence tolerance [Hz]
+
+    # %% Signal processing
+
+    xk = x0.copy()
+    i_active = np.arange(x0.size)  # blocks that have not converged
+    for k_iter in range(newton_max_it):
+        x = xk[i_active]
+        _, err_lz = shm_hsa_batch(np.concatenate((x, x + newton_dx,
+                                                  x - newton_dx))[:, np.newaxis],
+                                  np.tile(i_blocks[i_active], 3), spectra_e,
+                                  window_zero, block_size1500, samp_rate1500,
+                                  n_zeros_start, n_zeros_end, epsilon, executor)
+        e_mid, e_plus, e_minus = np.reshape(err_lz, (3, -1))
+
+        d_e = (e_plus - e_minus)/(2*newton_dx)  # Equation 149
+        d2_e = (e_plus - 2*e_mid + e_minus)/newton_dx**2  # Equation 150
+
+        # Equation 152
+        delta_x = 0.25*np.sign(d_e)*np.minimum(np.abs(d_e)/(np.abs(d2_e) + epsilon),
+                                               newton_step_lim)
+        xk[i_active] = x - delta_x  # Equation 151
+
+        i_active = i_active[~(np.abs(delta_x) <= newton_conv_tol)]
+        if i_active.size == 0:
+            break
+    # end of for loop for Newton iterations
+
+    return xk
+# end of shm_hsa_fine_tune function
+
+
+# %% shm_hsa_pipeline
+def shm_hsa_pipeline(spectra_e, spectra_phi, n_zeros_start, n_zeros_end,
+                     mod_spec_criterion, band_centre_freq, loud_thresh,
+                     block_size1500, samp_rate1500, mod_rate_initial,
+                     epsilon=1e-12, executor=None):
+    """shm_hsa_pipeline(spectra_e, spectra_phi, n_zeros_start, n_zeros_end,
+                        mod_spec_criterion, band_centre_freq, loud_thresh,
+                        block_size1500, samp_rate1500, mod_rate_initial,
+                        epsilon=1e-12, executor=None)
+
+    Runs the High-resolution Spectral Analysis (HSA) pipeline shm_hsa_block for
+    a set of time blocks and critical bands. Each block needs over 100 HSA
+    evaluations, i.e. solutions of a very small linear system. With one function
+    call for each, almost all of the time would be the overhead of the calls.
+    Therefore, all blocks advance together: the evaluations that they need next
+    are collected, and calculated at once (shm_hsa_batch). The result for a
+    block does not depend on the other blocks.
+
+    Parameters
+    ----------
+    spectra_e : 2D complex array
+        The complex DFT spectra P_E,l,z(k) of the windowed, downsampled
+        envelope blocks (Section 9.1.4 Equation 121) for k = 0, ..., 48,
+        arranged as [blocks, bins].
+
+    spectra_phi : 2D array
+        The envelope power spectra Phi_E,l,z(k) for k = 0, ..., 48
+        (Section 9.1.4 Equation 122), arranged as [blocks, bins].
+
+    n_zeros_start : 1D array of integers
+        Number of zeros at the start of the envelope analysis window
+        [n_zb,l,z] of each block.
+
+    n_zeros_end : 1D array of integers
+        Number of zeros at the end of the envelope analysis window
+        [n_ze,l,z] of each block.
+
+    mod_spec_criterion, band_centre_freq, loud_thresh : 1D arrays
+        Inputs of shm_hsa_block for each block.
+
+    block_size1500, samp_rate1500, mod_rate_initial, epsilon
+        See shm_hsa_block.
+
+    executor : concurrent.futures.Executor or None (default: None)
+        Thread pool used to solve the linear systems in parallel.
+
+    Returns
+    -------
+    a_hat, power_sum, n_hsa, fund_rate : 1D arrays
+        Outputs of shm_hsa_block for each block.
+
+    """
+
+    # %% Signal processing
+
+    # (the spectrum of each block is contiguous in memory)
+    spectra_e = np.ascontiguousarray(spectra_e)
+    spectra_phi = np.ascontiguousarray(spectra_phi)
+
+    n_blocks = spectra_e.shape[0]
+    outputs = np.zeros((4, n_blocks))
+
+    # window responses for the constant part [W_E,l,z,0(k)], for all bins
+    window_zero = shm_hsa_window_response(np.arange(spectra_e.shape[1]), 0.0,
+                                          block_size1500, samp_rate1500,
+                                          n_zeros_start[:, np.newaxis],
+                                          n_zeros_end[:, np.newaxis], epsilon)
+
+    block_pipelines = [shm_hsa_block(spectra_phi[i_block],
+                                     mod_spec_criterion[i_block],
+                                     band_centre_freq[i_block],
+                                     loud_thresh[i_block], block_size1500,
+                                     samp_rate1500, mod_rate_initial, epsilon)
+                       for i_block in range(n_blocks)]
+
+    # results to send to the pipeline of each block (None to start it)
+    replies = dict.fromkeys(range(n_blocks))
+    # evaluations that the blocks need next, as (block, modulation rates),
+    # grouped by the number of spectral lines (0 for the fine tuning)
+    requests = {}
+
+    while replies:
+        # advance the blocks to their next evaluation
+        for i_block, reply in replies.items():
+            try:
+                fc = block_pipelines[i_block].send(reply)
+            except StopIteration as pipeline_end:
+                outputs[:, i_block] = pipeline_end.value
+            else:
+                n_lines = fc.shape[1] if np.ndim(fc) else 0
+                requests.setdefault(n_lines, []).append((i_block, fc))
+        # end of for loop over blocks
+
+        # evaluate the HSA for all requests with the same number of lines
+        replies = {}
+        for n_lines in [n_lines for n_lines in requests if n_lines > 0]:
+            i_blocks, fc_blocks = zip(*requests.pop(n_lines))
+            n_systems = [fc.shape[0] for fc in fc_blocks]
+            p_hat, err_lz = shm_hsa_batch(np.concatenate(fc_blocks),
+                                          np.repeat(i_blocks, n_systems),
+                                          spectra_e, window_zero,
+                                          block_size1500, samp_rate1500,
+                                          n_zeros_start, n_zeros_end, epsilon,
+                                          executor)
+            i_end = np.cumsum(n_systems)[:-1]
+            replies.update(zip(i_blocks, zip(np.split(p_hat, i_end),
+                                             np.split(err_lz, i_end))))
+        # end of for loop over numbers of lines
+
+        # the fine tuning starts when all blocks have reached it
+        if not replies and requests:
+            i_blocks, x0 = zip(*requests.pop(0))
+            fc_opt = shm_hsa_fine_tune(np.array(x0), np.array(i_blocks),
+                                       spectra_e, window_zero, block_size1500,
+                                       samp_rate1500, n_zeros_start,
+                                       n_zeros_end, epsilon, executor)
+            replies.update(zip(i_blocks, fc_opt))
+    # end of while loop over evaluations
+
+    return tuple(outputs)
+# end of shm_hsa_pipeline function
