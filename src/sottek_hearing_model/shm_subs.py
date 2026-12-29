@@ -2132,8 +2132,10 @@ def shm_hsa_batch(fc, i_blocks, spectra_e, window_zero, block_size, samp_rate,
         # (a_ii*x_i^2 summed with 2*sum_{i<j}(a_ij*xi*xj) is exactly x'*A*x for
         # symmetric A, giving a compact, fully vectorised equivalent of Formula
         # (135))
+        x_aligned = align_vectors(x)
         err_lz[i_group] = (np.sum(np.abs(spectra_ek)**2, axis=1)
-                           + (x.mT@a@x)[:, 0, 0] - (2*b.mT@x)[:, 0, 0])
+                           + (align_vectors((x.mT@a).mT).mT@x_aligned)[:, 0, 0]
+                           - (align_vectors(2*b).mT@x_aligned)[:, 0, 0])
 
         # Section 9.1.4 Equation 123 (inverted) - recover the complex spectral
         # amplitudes from the solution vectors x, as TWO-SIDED line amplitudes
@@ -2141,6 +2143,17 @@ def shm_hsa_batch(fc, i_blocks, spectra_e, window_zero, block_size, samp_rate,
         p_hat[i_group, 0] = x[:, 0, 0]  # [phat_0,l,z], real-valued
         p_hat[i_group, 1:] = x[:, 1::2, 0] + 1j*x[:, 2::2, 0]  # [phat_fc,m,l,z], two-sided line amplitude
     # end of solve_group function
+
+    def align_vectors(vectors):
+        """Copies vectors [systems, elements, 1], so that each of them starts at a
+        multiple of 16 bytes in memory, as an array for a single system does. With
+        the BLAS library of macOS, the last digits of the product of two vectors
+        depend on this"""
+        n_systems, n_elements = vectors.shape[0:2]
+        aligned = np.empty((n_systems, n_elements + n_elements % 2, 1))
+        aligned[:, 0:n_elements] = vectors
+
+        return aligned[:, 0:n_elements]
 
     # the matrices of a group must have the same size: the systems are grouped
     # by the number of DFT bins
