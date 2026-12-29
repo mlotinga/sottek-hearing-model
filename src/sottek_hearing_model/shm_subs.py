@@ -17,6 +17,7 @@ bottleneck
 Functions
 ---------
 
+shm_kernel : Returns a function of the optional compiled kernel, if it can be used.
 shm_auditory_filtbank : Implements the auditory filter bank based on half-overlapping
                         critical bands.
 shm_basis_loudness : Computes the basis loudness.
@@ -91,9 +92,14 @@ from scipy.signal import (freqz, hilbert, lfilter, resample_poly, sosfilt,
 from scipy.special import comb
 from math import gcd
 from concurrent.futures import ThreadPoolExecutor
+import os
 import itertools
 import bottleneck as bn
 from sottek_hearing_model.plotting_tools import create_figure, show_plot
+try:
+    from sottek_hearing_model_kernel import functions as kernel_functions
+except ImportError:  # the compiled kernel is optional
+    kernel_functions = {}
 
 # set plot parameters
 mpl.rcParams['font.family'] = 'sans-serif'
@@ -101,6 +107,41 @@ mpl.rcParams['font.sans-serif'] = 'Arial'
 mpl.rcParams.update({'font.size': 14})
 mpl.rcParams['mathtext.fontset'] = 'stixsans'
 mpl.rcParams['figure.autolayout'] = True
+
+
+# %% shm_kernel
+def shm_kernel(name, *arrays):
+    """shm_kernel(name, *arrays)
+
+    Returns a function of the optional compiled kernel (see the folder kernel in
+    the repository), which gives exactly the same values as NumPy and SciPy, but
+    faster.
+
+    Parameters
+    ----------
+    name : string
+        Name of the function in sottek_hearing_model_kernel.
+
+    arrays : arrays
+        Arrays to be used with the function.
+
+    Returns
+    -------
+    function : function or None
+        None if NumPy and SciPy must be used instead: if the kernel is not
+        installed, if it does not give the same values as the installed versions
+        of NumPy and SciPy, if it is switched off (with the environment variable
+        SHM_KERNEL=0), or if the arrays contain special values.
+
+    """
+    function = kernel_functions.get(name)
+    if (function is None or os.environ.get("SHM_KERNEL") == "0"
+            or not all(array.dtype == np.float64 and np.all(np.isfinite(array))
+                       for array in arrays)):
+        return None
+
+    return function
+# end of shm_kernel function
 
 
 # %% shm_auditory_filtbank
@@ -170,6 +211,8 @@ def shm_auditory_filtbank(signal, out_plot=False, n_cores=1):
     else:
         raise ValueError("Input signal must have no more than two dimensions.")
 
+    filter_bands = shm_kernel("filter_bands", signal) if signal.ndim == 1 else None
+
     def filter_band(z_band):
         """Filters the signal for one critical band, and returns the filter"""
         # Section 5.1.4.1 Equation 8 ECMA-418-2:2025
@@ -190,6 +233,9 @@ def shm_auditory_filtbank(signal, out_plot=False, n_cores=1):
         i = range(1, k)
         b_m = ((((1 - d)**k)/np.sum(e_i[1:]*(d**i)))*(d**m_b)*e_i)*bp[0:k]
 
+        if filter_bands is not None:
+            return b_m, a_m  # (filtered below, four critical bands at once)
+
         # Recursive filter Section 5.1.4.2 Equation 13 ECMA-418-2:2025
         # Note, the results are complex so 2x the real-valued band-pass signal
         # is required.
@@ -207,6 +253,16 @@ def shm_auditory_filtbank(signal, out_plot=False, n_cores=1):
             band_filters = list(executor.map(filter_band, range(53)))
     else:  # no parallel processing
         band_filters = [filter_band(z_band) for z_band in range(53)]
+
+    if filter_bands is not None:
+        def filter_group(z_start):
+            """Filters the signal for four critical bands"""
+            z_bands = slice(z_start, min(z_start + 4, 53))
+            filter_bands(*zip(*band_filters[z_bands]), signal,
+                         signal_filtered[:, z_bands])
+
+        with ThreadPoolExecutor(max_workers=max(n_cores, 1)) as executor:
+            list(executor.map(filter_group, range(0, 53, 4)))
 
     # Plot figures
     if out_plot:
@@ -1117,6 +1173,14 @@ def shm_block_envelopes(signal, block_size, overlap=0, i_start=0,
                                                 overlap=overlap,
                                                 i_start=i_start,
                                                 end_shrink=True)
+
+    # (the kernel is only checked for the sizes used by the metrics)
+    analytic_blocks = shm_kernel("analytic_blocks", signal)
+    if (analytic_blocks is not None and downsample == 32
+            and block_size in (16384, 65536)):
+        analytic = analytic_blocks(signal, i_start + i_blocks, block_size,
+                                   downsample)
+        return np.asfortranarray(np.abs(analytic).T), i_blocks
 
     # (same samples as shm_downsample)
     envelopes = np.empty((len(range(0, block_size - 1, downsample)),

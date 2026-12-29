@@ -71,7 +71,8 @@ from matplotlib import pyplot as plt
 from scipy.fft import (fft)
 from scipy.signal import (windows, find_peaks, peak_prominences)
 from scipy.interpolate import PchipInterpolator
-from sottek_hearing_model.shm_subs import (shm_dimensional,
+from sottek_hearing_model.shm_subs import (shm_kernel,
+                                           shm_dimensional,
                                            shm_resample,
                                            shm_pre_proc,
                                            shm_outmid_ear_filter,
@@ -798,10 +799,15 @@ def shm_envelopes(z_band, block_size, overlap,
     # RMS of each block
     # (np.cumsum adds the samples one after the other, as np.sum does for the
     # segmented signal in shm_basis_loudness: the last digits depend on it)
-    signal_rect_sq = np.where(pn_omz_band <= 0, 0, pn_omz_band)[i_start:]**2
-    block_sum_sq = np.array([np.cumsum(signal_rect_sq[l_start:l_start
-                                                      + block_size])[-1]
-                             for l_start in l_blocks_out])
+    rectified_energy = shm_kernel("rectified_energy", pn_omz_band)
+    if rectified_energy is not None:
+        block_sum_sq = rectified_energy(pn_omz_band, i_start + l_blocks_out,
+                                        block_size)
+    else:
+        signal_rect_sq = np.where(pn_omz_band <= 0, 0, pn_omz_band)[i_start:]**2
+        block_sum_sq = np.array([np.cumsum(signal_rect_sq[l_start:l_start
+                                                          + block_size])[-1]
+                                 for l_start in l_blocks_out])
     block_rms = np.sqrt((2/block_size)*block_sum_sq)
 
     # Sections 5.1.8 and 5.1.9 ECMA-418-2:2025

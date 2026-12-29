@@ -70,7 +70,8 @@ from scipy.signal import lfilter
 from scipy.special import comb
 import matplotlib as mpl
 from matplotlib import pyplot as plt
-from sottek_hearing_model.shm_subs import (shm_resample, shm_pre_proc,
+from sottek_hearing_model.shm_subs import (shm_kernel,
+                                           shm_resample, shm_pre_proc,
                                            shm_outmid_ear_filter,
                                            shm_auditory_filtbank,
                                            shm_signal_blocks,
@@ -837,6 +838,40 @@ def shm_band_auto_correlation(z_band, band_centre_freqs, block_size_bands,
     # lags beyond 0.75*s_b are assigned zeros
     n_lags_calc = min(n_lags, int(0.75*block_size))
     n_blocks = i_blocks.size
+
+    block_spectra = shm_kernel("block_spectra", signal_rect)
+    normalised_acf = shm_kernel("normalised_acf")
+    if block_spectra is not None and n_blocks > 1:
+        # the same steps as below, but the loudness is calculated first, because
+        # the ACF is not needed for the blocks in which it is zero
+        chunk_size = 65536//block_size
+        block_sum_sq = np.empty(n_blocks)
+        for chunk in shm_block_chunks(n_blocks, chunk_size):
+            block_sum_sq[chunk] = np.sum(signal_sq_blocks[i_blocks[chunk]], axis=1)
+        block_rms = np.sqrt((2/block_size)*block_sum_sq)
+        band_basis_loudness = shm_basis_loudness_rms(block_rms,
+                                                     band_centre_freqs[z_band])
+
+        unbiased_norm_acf = np.zeros((n_lags, n_blocks), order='F')
+        l_loud = np.flatnonzero(band_basis_loudness)
+        if l_loud.size == 0:
+            return z_band, unbiased_norm_acf
+        if l_loud.size < chunk_size:
+            # (no smaller chunks: NumPy multiplies small arrays in another
+            # order, and the last digits would be different)
+            l_loud = np.union1d(l_loud, np.arange(min(chunk_size, n_blocks)))
+
+        for chunk in shm_block_chunks(l_loud.size, chunk_size):
+            l_blocks = l_loud[chunk]
+            i_signal = i_start + i_blocks[l_blocks]
+            fft_vals = block_spectra(signal_rect, i_signal, block_size)
+            power = fft_vals*np.conj(fft_vals)
+            normalised_acf(power, signal_rect, i_signal,
+                           band_basis_loudness[l_blocks], epsilon, n_lags_calc,
+                           unbiased_norm_acf, l_blocks)
+
+        return z_band, unbiased_norm_acf
+
     unscaled_acf = np.empty((n_lags_calc, n_blocks), order='F')
     # the sums in Equation 29 for lag m are over the first and the last s_b - m
     # squared samples of the block: for the lags calculated, they are the last
@@ -1009,9 +1044,21 @@ def shm_band_loud_components(z_band, band_centre_freqs, block_size_bands,
     kz_max = np.zeros(n_blocks, dtype=int)
     lag_win_acf_pad = np.zeros((31, mz_end + 1), dtype=complex)
     fft_lag_win_acf = np.empty((31, 2*max_block_size), dtype=complex)
+    # (if the ACF is zero, the spectrum is zero too)
+    remaining = np.any(lag_win_acf, axis=0)
+
+    spectrum_peaks = shm_kernel("spectrum_peaks", lag_win_acf)
+    if spectrum_peaks is not None:
+        # only for the frequencies at which the spectra can have their maximum
+        l_near, k_near, fft_near = spectrum_peaks(lag_win_acf, mz_start,
+                                                  2*max_block_size)
+        max_mag, kz_max = shm_first_max(max_mag, l_near, k_near, np.abs(fft_near),
+                                        epsilon)
+        remaining[l_near] = False
+
     for chunk in shm_block_chunks(n_blocks, chunk_size=16):
-        if not np.any(lag_win_acf[:, chunk]):
-            continue  # the spectra are zero too
+        if not np.any(remaining[chunk]):
+            continue
 
         n_chunk = chunk.stop - chunk.start
         lag_win_acf_pad.real[0:n_chunk, mz_start:] = lag_win_acf[:, chunk].T
@@ -1138,7 +1185,7 @@ def shm_spectrum_max(spectra, epsilon):
 
     # %% Signal processing
 
-    n_blocks, n_bins = spectra.shape
+    n_bins = spectra.shape[1]
     n_half = n_bins//2 + 1  # number of bins without the negative frequencies
 
     mag = np.abs(spectra[:, 0:n_half])
@@ -1163,16 +1210,56 @@ def shm_spectrum_max(spectra, epsilon):
     k_near = np.concatenate((k_near, -k_near % n_bins))
     mag_near = np.abs(spectra[l_near, k_near])
 
+    return shm_first_max(max_mag, l_near, k_near, mag_near, epsilon)
+# end of shm_spectrum_max function
+
+
+# %% shm_first_max
+def shm_first_max(max_mag, l_near, k_near, mag_near, epsilon):
+    """shm_first_max(max_mag, l_near, k_near, mag_near, epsilon)
+
+    Returns the maximum magnitude of spectra, and the index at which it first
+    occurs after rounding to 8 decimal places, from the bins with the largest
+    magnitudes.
+
+    Parameters
+    ----------
+    max_mag : 1D array
+        Smallest possible value of the maximum magnitude of each spectrum.
+
+    l_near, k_near : 1D arrays of integers
+        Index of the spectrum, and index of the bin, for each of the bins.
+
+    mag_near : 1D array
+        Magnitude for each of the bins.
+
+    epsilon : float
+        Magnitudes up to this value are taken as zero.
+
+    Returns
+    -------
+    max_mag : 1D array
+        Maximum magnitude of each spectrum.
+
+    k_max : 1D array of integers
+        Index of the first maximum of each rounded magnitude spectrum (zero for
+        spectra without any bins in l_near).
+
+    """
+
+    # %% Signal processing
+
     np.maximum.at(max_mag, l_near, mag_near)
     max_mag[max_mag <= epsilon] = 0.0
 
     # NOTE: round is used to resolve discrepancies due to tiny floating point values at spectral line pairs
     is_max = np.round(mag_near, 8) == np.round(max_mag, 8)[l_near]
-    k_max = np.full(n_blocks, n_bins)
+    k_max = np.full(max_mag.size, np.iinfo(int).max)
     np.minimum.at(k_max, l_near[is_max], k_near[is_max])
+    k_max[k_max == np.iinfo(int).max] = 0
 
     return max_mag, k_max
-# end of shm_spectrum_max function
+# end of shm_first_max function
 
 
 # %% shm_noise_red_lowpass
